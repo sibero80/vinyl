@@ -1,0 +1,13 @@
+[Unit]
+Description=VinylBridge Bluetooth Auto-Pairing Agent
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/vinyl-bridge/bt_auto_agent.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

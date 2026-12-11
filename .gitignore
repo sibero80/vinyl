@@ -1,0 +1,26 @@
+# Android / Gradle
+android-tv/.gradle/
+android-tv/build/
+android-tv/app/build/
+android-tv/app/.cxx/
+android-tv/local.properties
+*.apk
+*.aab
+*.ap_
+
+# Optional prebuilt native libs (rebuilt via scripts/build-projectm-android.sh)
+android-tv/app/src/main/jniLibs/
+.projectm-build/
+
+# Raspberry Pi C build artifacts
+pi-vinyl-bridge/vinyl_bridge
+*.o
+*.out
+
+# IDE / OS / Python
+.idea/
+*.iml
+.DS_Store
+__pycache__/
+*.pyc
+.vscode/

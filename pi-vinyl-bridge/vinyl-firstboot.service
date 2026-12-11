@@ -1,0 +1,15 @@
+[Unit]
+Description=VinylBridge One-Time First Boot Setup
+After=network-online.target bluetooth.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/vinyl-firstboot.done
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vinyl-bridge/firstboot-setup.sh
+StandardOutput=journal+console
+StandardError=journal+console
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

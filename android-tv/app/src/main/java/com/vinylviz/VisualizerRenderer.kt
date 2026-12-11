@@ -1,0 +1,1697 @@
+package com.vinylviz
+
+import android.graphics.Color
+import android.opengl.GLES30
+import android.opengl.GLES31
+import android.opengl.GLSurfaceView
+import android.util.Log
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.security.MessageDigest
+import java.util.Random
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * High-performance OpenGL ES 3.2 Renderer for Chromecast Mali-G31:
+ *  - FP16 (mediump) shader ALU + pre-cached uniform locations
+ *  - GL_RGB565 (with GL_RGBA8 fallback) + glInvalidateFramebuffer tile bandwidth savings
+ *  - Selectable feedback FBO resolution (540p / 720p / 1080p) + crisp native 1080p geometry overlays
+ *  - GLES 3.2 Compute Shader 4,096-particle galaxy (Preset #15)
+ */
+class VisualizerRenderer(
+    private val engine: AudioEngine,
+    private val ledMapper: LedColorMapper,
+    private val projectM: ProjectMBridge? = null,
+    private val cacheDir: File? = null,
+) : GLSurfaceView.Renderer {
+
+    companion object {
+        const val NUM_PARTICLES = 4096
+        private const val LINE_VERTS = 128
+        private const val MESH_COLS = 32
+        private const val MESH_ROWS = 18
+        private const val MESH_INDEX_COUNT = MESH_COLS * MESH_ROWS * 6
+        private const val PM_FBO_W = 1024
+        private const val PM_FBO_H = 576
+        val PRESET_NAMES = listOf(
+            "MilkDrop: Plasma Warp",
+            "WMP: Alchemy Nebula",
+            "WMP: Bars & Waves",
+            "WMP: Fire Storm",
+            "WMP: Ocean Mist",
+            "WMP: Phosphor Scope",
+            "WMP: Battery Kaleidoscope",
+            "WMP: Ambience Liquid",
+            "Winamp: Geiss Classic",
+            "Winamp: AVS 3D Knot",
+            "Winamp: MilkDrop Mandala",
+            "Winamp: AVS Matrix Spectrum",
+            "MilkDrop: Hyperspace Tunnel",
+            "Vinyl Groove Radial",
+            "GLES 3.2: Compute Galaxy",
+            "MilkDrop Native (projectM)",
+        )
+    }
+
+    private data class PresetLocs(
+        val prog: Int,
+        val aPos: Int,
+        val uAudio: Int,
+        val uPrev: Int,
+        val uPalTex: Int,
+        val uRes: Int,
+        val uTime: Int,
+        val uBass: Int,
+        val uMid: Int,
+        val uHigh: Int,
+        val uBeat: Int,
+        val uPalMix: Int,
+        val uWarpMode: Int,
+        val uWarpZoom: Int,
+        val uWarpParam: Int,
+    )
+
+    @Volatile var presetIndex = 0
+    @Volatile var paletteIndex = 0
+    @Volatile var autoCycle = false
+    @Volatile var renderQuality = 2 // 0=540p, 1=720p HWC, 2=900p Crisp, 3=1080p Native
+        private set
+    @Volatile var activeFboWidth = 1600
+        private set
+    @Volatile var activeFboHeight = 900
+        private set
+    @Volatile var screenWidth = 1920
+        private set
+    @Volatile var screenHeight = 1080
+        private set
+    @Volatile var blitMode = "glBlit"
+        private set
+    @Volatile var shaderInitMs = 0
+        private set
+    @Volatile var shaderCacheHits = 0
+        private set
+    @Volatile var shaderCacheTotal = 0
+        private set
+    @Volatile var fbFetchActive = false
+        private set
+
+    @Volatile var currentFps = 0f
+        private set
+    @Volatile var avgCpuMs = 0f
+        private set
+    @Volatile var avgBreakStr = ""
+        private set
+    @Volatile var isBenchmarking = false
+        private set
+    @Volatile var lastBenchmarkReport = "Not run yet"
+        private set
+    @Volatile var supportsCompute = false
+        private set
+
+    private var desiredQuality = 2
+    private var appliedQuality = -1
+    private var screenW = 1920
+    private var screenH = 1080
+    private var useGlBlit = true
+    private var blitChecked = false
+    private var shaderCacheDir: File? = null
+    private var glRendererStr = ""
+    private var glVersionStr = ""
+    private var canCacheProgramBinary = false
+    private var startNs = System.nanoTime()
+    private var prevFrameNs = System.nanoTime()
+    private var lastLedSendMs = 0L
+    private var lastCycleMs = System.currentTimeMillis()
+
+    // Rolling FPS & CPU frame time counter
+    private var fpsLastMarkNs = System.nanoTime()
+    private var fpsFrames = 0
+    private var cpuSumNs = 0L
+    private var tTexSumNs = 0L
+    private var tPass1SumNs = 0L
+    private var tPass2SumNs = 0L
+    private var tOvSumNs = 0L
+
+    // Benchmark state
+    private var benchIdx = 0
+    private var benchPhaseStartNs = 0L
+    private var benchMeasureFrames = 0
+    private var benchMeasureSumNs = 0L
+    private var benchMinFrameNs = Long.MAX_VALUE
+    private var benchMaxFrameNs = 0L
+    private var benchPrevFrameNs = 0L
+    private var benchLines = ArrayList<String>()
+    private var benchSavedPreset = 0
+    private var benchSavedAutoCycle = false
+    private var benchSavedMode = AudioEngine.InputMode.AUTO
+    private var benchOnProgress: ((String) -> Unit)? = null
+    private var benchOnDone: ((String) -> Unit)? = null
+
+    private var quadVbo = 0
+    private var meshVbo = 0
+    private var meshIbo = 0
+    private lateinit var lineBuf: FloatBuffer
+    private val lineArr = FloatArray(LINE_VERTS * 2)
+    private var audioTex = 0
+    private val audioByteBuf = ByteBuffer.allocateDirect(AudioAnalyzer.TEX_WIDTH * AudioAnalyzer.TEX_HEIGHT)
+    private var palTex = 0
+    private val palByteBuf = ByteBuffer.allocateDirect(256 * 3)
+    private var lastLutPreset = -1
+    private var lastLutPalIdx = -1
+    private var lastAlbumVer = -1
+
+    private val fboIds = IntArray(2)
+    private val fboTex = IntArray(2)
+    private var fboAllocated = false
+    private var pmFbo = 0
+    private var pmTex = 0
+    private var ping = 0
+    private val invalidateAttachment = intArrayOf(GLES30.GL_COLOR_ATTACHMENT0)
+    private val invalidateDefaultColor = intArrayOf(GLES30.GL_COLOR)
+
+    private val presetLocs = ArrayList<PresetLocs>()
+    private val presetUsesFbFetch = BooleanArray(15)
+    private var blitProg = 0
+    private var blitAPos = 0
+    private var blitUTex = 0
+
+    private var lineProg = 0
+    private var lineAPos = 0
+    private var lineUCol = 0
+
+    // Compute particle system (GLES 3.1/3.2)
+    private var computeProg = 0
+    private var compUAudio = 0
+    private var compUTime = 0
+    private var compUDt = 0
+    private var compUBass = 0
+    private var compUHigh = 0
+    private var compUBeat = 0
+
+    private var particleDrawProg = 0
+    private var partAPosVel = 0
+    private var partAMeta = 0
+    private var partUResY = 0
+    private var partUAspect = 0
+    private var partUBeat = 0
+    private var partUPalA = 0
+    private var partUPalB = 0
+    private var partUPalC = 0
+    private var partUPalMix = 0
+    private var particleSsbo = 0
+
+    fun setRenderQuality(q: Int) {
+        val clamped = q.coerceIn(0, 3)
+        renderQuality = clamped
+        desiredQuality = clamped
+    }
+
+    fun startBenchmark(onProgress: (String) -> Unit, onDone: (String) -> Unit) {
+        if (isBenchmarking) return
+        benchOnProgress = onProgress
+        benchOnDone = onDone
+        benchSavedPreset = presetIndex
+        benchSavedAutoCycle = autoCycle
+        benchSavedMode = engine.mode
+        autoCycle = false
+        if (engine.mode != AudioEngine.InputMode.DEMO && !engine.isExternalPlaying) {
+            engine.mode = AudioEngine.InputMode.DEMO
+        }
+        benchLines = ArrayList(PRESET_NAMES.size)
+        benchIdx = 0
+        benchMeasureFrames = 0
+        benchMeasureSumNs = 0L
+        benchMinFrameNs = Long.MAX_VALUE
+        benchMaxFrameNs = 0L
+        benchPhaseStartNs = System.nanoTime()
+        benchPrevFrameNs = benchPhaseStartNs
+        presetIndex = 0
+        isBenchmarking = true
+        onProgress("Benchmarking [1/${PRESET_NAMES.size}] ${PRESET_NAMES[0]}...")
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        val initStartNs = System.nanoTime()
+        val verts = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+        val quadBuf = ByteBuffer.allocateDirect(verts.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        quadBuf.put(verts).position(0)
+        val vboArr = IntArray(3)
+        GLES30.glGenBuffers(3, vboArr, 0)
+        quadVbo = vboArr[0]
+        meshVbo = vboArr[1]
+        meshIbo = vboArr[2]
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, verts.size * 4, quadBuf, GLES30.GL_STATIC_DRAW)
+
+        // Upload static 32x18 vertex warp mesh (33x19 verts, 3456 triangle indices)
+        val vxCount = MESH_COLS + 1
+        val vyCount = MESH_ROWS + 1
+        val meshVerts = FloatArray(vxCount * vyCount * 2)
+        var mv = 0
+        for (y in 0 until vyCount) {
+            val ny = -1f + 2f * y / MESH_ROWS
+            for (x in 0 until vxCount) {
+                val nx = -1f + 2f * x / MESH_COLS
+                meshVerts[mv++] = nx
+                meshVerts[mv++] = ny
+            }
+        }
+        val meshBuf = ByteBuffer.allocateDirect(meshVerts.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        meshBuf.put(meshVerts).position(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, meshVbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, meshVerts.size * 4, meshBuf, GLES30.GL_STATIC_DRAW)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+
+        val meshIdx = ShortArray(MESH_INDEX_COUNT)
+        var mi = 0
+        for (y in 0 until MESH_ROWS) {
+            val row0 = y * vxCount
+            val row1 = (y + 1) * vxCount
+            for (x in 0 until MESH_COLS) {
+                val i00 = (row0 + x).toShort()
+                val i10 = (row0 + x + 1).toShort()
+                val i01 = (row1 + x).toShort()
+                val i11 = (row1 + x + 1).toShort()
+                meshIdx[mi++] = i00
+                meshIdx[mi++] = i10
+                meshIdx[mi++] = i01
+                meshIdx[mi++] = i10
+                meshIdx[mi++] = i11
+                meshIdx[mi++] = i01
+            }
+        }
+        val idxBuf = ByteBuffer.allocateDirect(meshIdx.size * 2).order(ByteOrder.nativeOrder()).asShortBuffer()
+        idxBuf.put(meshIdx).position(0)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, meshIbo)
+        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, meshIdx.size * 2, idxBuf, GLES30.GL_STATIC_DRAW)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+
+        lineBuf = ByteBuffer.allocateDirect(LINE_VERTS * 2 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+
+        val glVer = GLES30.glGetString(GLES30.GL_VERSION) ?: ""
+        val glRend = GLES30.glGetString(GLES30.GL_RENDERER) ?: ""
+        val glExt = GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: ""
+        glVersionStr = glVer
+        glRendererStr = glRend
+        supportsCompute = glVer.contains("3.1") || glVer.contains("3.2")
+
+        val fmts = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_NUM_PROGRAM_BINARY_FORMATS, fmts, 0)
+        canCacheProgramBinary = (cacheDir != null && fmts[0] > 0)
+        shaderCacheDir = if (canCacheProgramBinary) File(cacheDir, "mali_shader_cache_v1").apply { mkdirs() } else null
+        shaderCacheHits = 0
+        shaderCacheTotal = 0
+
+        val texArr = IntArray(2)
+        GLES30.glGenTextures(2, texArr, 0)
+        audioTex = texArr[0]
+        palTex = texArr[1]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, audioTex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8,
+            AudioAnalyzer.TEX_WIDTH, AudioAnalyzer.TEX_HEIGHT, 0,
+            GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, null
+        )
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, palTex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGB8,
+            256, 1, 0, GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, null
+        )
+        lastLutPreset = -1
+
+        setupFbosForQuality(desiredQuality)
+        setupPmFbo()
+
+        blitProg = linkProgram(VS_QUAD, FS_BLIT)
+        blitAPos = GLES30.glGetAttribLocation(blitProg, "aPos")
+        blitUTex = GLES30.glGetUniformLocation(blitProg, "uTex")
+
+        lineProg = linkProgram(VS_LINE, FS_LINE)
+        lineAPos = GLES30.glGetAttribLocation(lineProg, "aPos")
+        lineUCol = GLES30.glGetUniformLocation(lineProg, "uColor")
+
+        // Validated on Chromecast Mali-G31: GL_EXT_shader_framebuffer_fetch compiles cleanly
+        // but regresses Preset #14 at 1080p (49.3 -> 45.2 fps) vs RGB565 ping-pong, so keep disabled.
+        val hasExtFbFetch = false && glExt.contains("GL_EXT_shader_framebuffer_fetch")
+        fbFetchActive = false
+        presetLocs.clear()
+        for (i in PRESET_SHADERS.indices) {
+            var src = PRESET_SHADERS[i]
+            var p = 0
+            presetUsesFbFetch[i] = false
+            if (hasExtFbFetch && (i == 5 || i == 13)) {
+                val fetchSrc = buildFbFetchShader(src)
+                if (fetchSrc != null) {
+                    try {
+                        p = linkProgram(VS_WARP, fetchSrc)
+                        presetUsesFbFetch[i] = true
+                        fbFetchActive = true
+                    } catch (e: Exception) {
+                        Log.w("VinylViz", "GL_EXT_shader_framebuffer_fetch fallback on preset $i: ${e.message}")
+                        p = 0
+                    }
+                }
+            }
+            if (p == 0) {
+                p = linkProgram(VS_WARP, src)
+            }
+            presetLocs.add(
+                PresetLocs(
+                    prog = p,
+                    aPos = GLES30.glGetAttribLocation(p, "aPos"),
+                    uAudio = GLES30.glGetUniformLocation(p, "uAudio"),
+                    uPrev = GLES30.glGetUniformLocation(p, "uPrev"),
+                    uPalTex = GLES30.glGetUniformLocation(p, "uPalTex"),
+                    uRes = GLES30.glGetUniformLocation(p, "uRes"),
+                    uTime = GLES30.glGetUniformLocation(p, "uTime"),
+                    uBass = GLES30.glGetUniformLocation(p, "uBass"),
+                    uMid = GLES30.glGetUniformLocation(p, "uMid"),
+                    uHigh = GLES30.glGetUniformLocation(p, "uHigh"),
+                    uBeat = GLES30.glGetUniformLocation(p, "uBeat"),
+                    uPalMix = GLES30.glGetUniformLocation(p, "uPalMix"),
+                    uWarpMode = GLES30.glGetUniformLocation(p, "uWarpMode"),
+                    uWarpZoom = GLES30.glGetUniformLocation(p, "uWarpZoom"),
+                    uWarpParam = GLES30.glGetUniformLocation(p, "uWarpParam"),
+                )
+            )
+        }
+
+        if (supportsCompute) {
+            initComputeParticles()
+        }
+        projectM?.initOnGlThread(activeFboWidth, activeFboHeight)
+        shaderInitMs = ((System.nanoTime() - initStartNs) / 1_000_000L).toInt()
+    }
+
+    private fun setupPmFbo() {
+        val ids = IntArray(1)
+        val texs = IntArray(1)
+        GLES30.glGenFramebuffers(1, ids, 0)
+        GLES30.glGenTextures(1, texs, 0)
+        pmFbo = ids[0]
+        pmTex = texs[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, pmTex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+            PM_FBO_W, PM_FBO_H, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, pmFbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, pmTex, 0
+        )
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+    }
+
+    private fun setupFbosForQuality(quality: Int) {
+        val (w, h) = when (quality) {
+            0 -> Pair(960, 540)
+            2 -> Pair(1600, 900)
+            3 -> Pair(1920, 1080)
+            else -> Pair(1280, 720)
+        }
+        if (fboAllocated) {
+            GLES30.glDeleteFramebuffers(2, fboIds, 0)
+            GLES30.glDeleteTextures(2, fboTex, 0)
+        }
+        GLES30.glGenFramebuffers(2, fboIds, 0)
+        GLES30.glGenTextures(2, fboTex, 0)
+
+        var useRgb565 = true
+        for (attempt in 0..1) {
+            var ok = true
+            for (i in 0..1) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTex[i])
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+                if (useRgb565) {
+                    GLES30.glTexImage2D(
+                        GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGB565,
+                        w, h, 0, GLES30.GL_RGB, GLES30.GL_UNSIGNED_SHORT_5_6_5, null
+                    )
+                } else {
+                    GLES30.glTexImage2D(
+                        GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+                        w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+                    )
+                }
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboIds[i])
+                GLES30.glFramebufferTexture2D(
+                    GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                    GLES30.GL_TEXTURE_2D, fboTex[i], 0
+                )
+                if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                    ok = false
+                    break
+                }
+                GLES30.glClearColor(0f, 0f, 0f, 1f)
+                GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            }
+            if (ok) break
+            useRgb565 = false
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        fboAllocated = true
+        appliedQuality = quality
+        activeFboWidth = w
+        activeFboHeight = h
+    }
+
+    private fun initComputeParticles() {
+        try {
+            shaderCacheTotal++
+            val compKey = "CS|$CS_PARTICLES"
+            var p = loadCachedProgram(compKey)
+            if (p == 0) {
+                val cs = compileShader(GLES31.GL_COMPUTE_SHADER, CS_PARTICLES)
+                p = GLES30.glCreateProgram()
+                GLES30.glAttachShader(p, cs)
+                if (canCacheProgramBinary) {
+                    GLES30.glProgramParameteri(p, GLES30.GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GLES30.GL_TRUE)
+                }
+                GLES30.glLinkProgram(p)
+                GLES30.glDeleteShader(cs)
+                val status = IntArray(1)
+                GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, status, 0)
+                if (status[0] == 0) {
+                    val err = GLES30.glGetProgramInfoLog(p)
+                    GLES30.glDeleteProgram(p)
+                    throw RuntimeException("Compute link error: $err")
+                }
+                if (canCacheProgramBinary) saveCachedProgram(p, compKey)
+            }
+            computeProg = p
+            compUAudio = GLES30.glGetUniformLocation(p, "uAudio")
+            compUTime = GLES30.glGetUniformLocation(p, "uTime")
+            compUDt = GLES30.glGetUniformLocation(p, "uDt")
+            compUBass = GLES30.glGetUniformLocation(p, "uBass")
+            compUHigh = GLES30.glGetUniformLocation(p, "uHigh")
+            compUBeat = GLES30.glGetUniformLocation(p, "uBeat")
+
+            particleDrawProg = linkProgram(VS_PARTICLE, FS_PARTICLE)
+            partAPosVel = GLES30.glGetAttribLocation(particleDrawProg, "aPosVel")
+            partAMeta = GLES30.glGetAttribLocation(particleDrawProg, "aMeta")
+            partUResY = GLES30.glGetUniformLocation(particleDrawProg, "uResY")
+            partUAspect = GLES30.glGetUniformLocation(particleDrawProg, "uAspect")
+            partUBeat = GLES30.glGetUniformLocation(particleDrawProg, "uBeat")
+            partUPalA = GLES30.glGetUniformLocation(particleDrawProg, "uPalA")
+            partUPalB = GLES30.glGetUniformLocation(particleDrawProg, "uPalB")
+            partUPalC = GLES30.glGetUniformLocation(particleDrawProg, "uPalC")
+            partUPalMix = GLES30.glGetUniformLocation(particleDrawProg, "uPalMix")
+
+            val rng = Random(1337L)
+            val initData = ByteBuffer.allocateDirect(NUM_PARTICLES * 8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            for (i in 0 until NUM_PARTICLES) {
+                val r = 0.05f + rng.nextFloat() * 0.9f
+                val ang = rng.nextFloat() * (2f * Math.PI.toFloat())
+                val x = cos(ang) * r
+                val y = sin(ang) * r
+                val vx = -sin(ang) * 0.12f
+                val vy = cos(ang) * 0.12f
+                initData.put(x)
+                initData.put(y)
+                initData.put(vx)
+                initData.put(vy)
+                initData.put(rng.nextFloat())                 // hue
+                initData.put(2.2f + rng.nextFloat() * 4.2f)   // size
+                initData.put(rng.nextFloat())                 // life
+                initData.put(rng.nextFloat())                 // freq band
+            }
+            initData.position(0)
+
+            val bufs = IntArray(1)
+            GLES30.glGenBuffers(1, bufs, 0)
+            particleSsbo = bufs[0]
+            GLES30.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, particleSsbo)
+            GLES30.glBufferData(GLES31.GL_SHADER_STORAGE_BUFFER, NUM_PARTICLES * 8 * 4, initData, GLES30.GL_DYNAMIC_DRAW)
+            GLES30.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, 0)
+        } catch (e: Exception) {
+            Log.w("VinylViz", "Compute init fallback: ${e.message}")
+            supportsCompute = false
+        }
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        screenW = width.coerceAtLeast(1)
+        screenH = height.coerceAtLeast(1)
+        screenWidth = screenW
+        screenHeight = screenH
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        val frameNs = System.nanoTime()
+        val dtSec = ((frameNs - prevFrameNs) / 1e9f).coerceIn(0.001f, 0.05f)
+        prevFrameNs = frameNs
+
+        if (desiredQuality != appliedQuality) {
+            setupFbosForQuality(desiredQuality)
+        }
+
+        fpsFrames++
+        val fpsDt = frameNs - fpsLastMarkNs
+        if (fpsDt >= 500_000_000L) {
+            currentFps = fpsFrames * 1e9f / fpsDt
+            avgCpuMs = if (fpsFrames > 0) (cpuSumNs / fpsFrames) / 1e6f else 0f
+            if (fpsFrames > 0) {
+                avgBreakStr = String.format(
+                    "tex=%.2f p1=%.2f p2=%.2f ov=%.2f",
+                    (tTexSumNs / fpsFrames) / 1e6f,
+                    (tPass1SumNs / fpsFrames) / 1e6f,
+                    (tPass2SumNs / fpsFrames) / 1e6f,
+                    (tOvSumNs / fpsFrames) / 1e6f,
+                )
+            }
+            fpsFrames = 0
+            cpuSumNs = 0L
+            tTexSumNs = 0L
+            tPass1SumNs = 0L
+            tPass2SumNs = 0L
+            tOvSumNs = 0L
+            fpsLastMarkNs = frameNs
+        }
+
+        if (isBenchmarking) {
+            tickBenchmark(frameNs)
+        }
+
+        val nowMs = System.currentTimeMillis()
+        if (!isBenchmarking && autoCycle && nowMs - lastCycleMs > 20000L) {
+            if (presetIndex.mod(PRESET_NAMES.size) == 15 && projectM != null && projectM.presetCount > 1) {
+                projectM.stepPreset(1)
+            } else {
+                presetIndex = (presetIndex + 1) % PRESET_NAMES.size
+            }
+            lastCycleMs = nowMs
+        }
+
+        val t0Ns = System.nanoTime()
+        val snap = engine.analyzer.latestSnapshot()
+        val metrics = snap.metrics
+        val texBytes = snap.textureBytes
+        val tSec = ((frameNs - startNs) / 1e9).toFloat()
+
+        if (nowMs - lastLedSendMs >= 33L) {
+            lastLedSendMs = nowMs
+            val pkt = ledMapper.buildPacket(presetIndex, paletteIndex, tSec, snap.bands64, metrics)
+            engine.sendLedFrame(pkt)
+        }
+
+        audioByteBuf.clear()
+        audioByteBuf.put(texBytes)
+        audioByteBuf.flip()
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, audioTex)
+        GLES30.glTexSubImage2D(
+            GLES30.GL_TEXTURE_2D, 0, 0, 0,
+            AudioAnalyzer.TEX_WIDTH, AudioAnalyzer.TEX_HEIGHT,
+            GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, audioByteBuf
+        )
+        val t1Ns = System.nanoTime()
+
+        val activePreset = presetIndex.mod(PRESET_NAMES.size)
+        val pal = ColorPalette.PALETTES[paletteIndex.mod(ColorPalette.PALETTES.size)]
+
+        val dst = ping
+        val src = 1 - ping
+
+        if (activePreset == 15 && projectM != null && ProjectMBridge.nativeLoaded) {
+            if (screenW <= PM_FBO_W) {
+                // Direct-to-FBO-0 at 540p
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateDefaultColor, 0)
+                GLES30.glViewport(0, 0, screenW, screenH)
+                projectM.renderFrame(0, screenW, screenH)
+                GLES30.glBindVertexArray(0)
+                GLES30.glDisable(GLES30.GL_BLEND)
+                GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+            } else {
+                // Render into adaptive 1024x576 FBO and hardware-upscale to screen
+                projectM.renderFrame(pmFbo, PM_FBO_W, PM_FBO_H)
+                GLES30.glBindVertexArray(0)
+                GLES30.glDisable(GLES30.GL_BLEND)
+                GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+                blitFboToScreen(pmFbo, pmTex, PM_FBO_W, PM_FBO_H)
+            }
+            val tEndNs = System.nanoTime()
+            tTexSumNs += (t1Ns - t0Ns)
+            tPass1SumNs += (tEndNs - t1Ns)
+            cpuSumNs += (tEndNs - frameNs)
+            return
+        }
+
+        val shaderIdx = activePreset.coerceAtMost(PRESET_SHADERS.lastIndex)
+        val locs = presetLocs[shaderIdx]
+        val inPlace = presetUsesFbFetch[shaderIdx]
+        val targetFbo = if (inPlace) fboIds[src] else fboIds[dst]
+        val targetTex = if (inPlace) fboTex[src] else fboTex[dst]
+        updatePaletteLutIfNeeded(shaderIdx, paletteIndex.mod(ColorPalette.PALETTES.size), pal)
+
+        // Pass 1: Feedback shader at selected FBO resolution via 32x18 vertex warp mesh
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFbo)
+        if (!inPlace) {
+            GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateAttachment, 0)
+        }
+        GLES30.glViewport(0, 0, activeFboWidth, activeFboHeight)
+        GLES30.glUseProgram(locs.prog)
+
+        if (!inPlace && locs.uPrev >= 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTex[src])
+            GLES30.glUniform1i(locs.uPrev, 1)
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, palTex)
+
+        GLES30.glUniform1i(locs.uAudio, 0)
+        GLES30.glUniform1i(locs.uPalTex, 2)
+        GLES30.glUniform2f(locs.uRes, activeFboWidth.toFloat(), activeFboHeight.toFloat())
+        GLES30.glUniform1f(locs.uTime, tSec)
+        GLES30.glUniform1f(locs.uBass, metrics.bass)
+        GLES30.glUniform1f(locs.uMid, metrics.mid)
+        GLES30.glUniform1f(locs.uHigh, metrics.high)
+        GLES30.glUniform1f(locs.uBeat, metrics.beat)
+        GLES30.glUniform1f(locs.uPalMix, if (pal.useOverride) 1f else 0f)
+
+        val warpMode = when (shaderIdx) {
+            0 -> 0
+            1, 6, 10, 12 -> 1
+            2, 11 -> 2
+            3 -> 3
+            4 -> 4
+            5, 13 -> 5
+            7 -> 7
+            8 -> 8
+            else -> 9
+        }
+        val warpZoom = when (shaderIdx) {
+            1 -> 0.985f
+            6 -> 0.97f
+            10 -> 0.965f
+            12 -> 0.96f
+            2 -> -0.002f
+            11 -> 0.008f
+            9 -> 0.972f - 0.015f * metrics.beat
+            14 -> 0.985f - 0.01f * metrics.beat
+            else -> 1f
+        }
+        val warpParam = when (shaderIdx) {
+            9 -> 0.012f * sin(tSec * 0.5f)
+            14 -> 0.015f * (0.5f + metrics.bass)
+            else -> 0f
+        }
+        GLES30.glUniform1i(locs.uWarpMode, warpMode)
+        GLES30.glUniform1f(locs.uWarpZoom, warpZoom)
+        GLES30.glUniform1f(locs.uWarpParam, warpParam)
+
+        drawWarpMesh(locs.aPos)
+
+        if (activePreset == 14 && supportsCompute && particleSsbo != 0) {
+            dispatchComputeGalaxy(tSec, dtSec, metrics)
+        }
+
+        // Pass 2: Blit FBO to framebuffer 0 (glBlitFramebuffer + invalidate, auto-fallback to blitProg)
+        val t2Ns = System.nanoTime()
+        blitFboToScreen(targetFbo, targetTex, activeFboWidth, activeFboHeight)
+        val t3Ns = System.nanoTime()
+
+        if (activePreset == 5 || activePreset == 9) {
+            drawLineOverlay(activePreset, pal, tSec, metrics, texBytes)
+        } else if (activePreset == 14 && supportsCompute && particleSsbo != 0) {
+            drawComputeParticles(pal, metrics)
+        }
+        val t4Ns = System.nanoTime()
+
+        if (!inPlace) {
+            ping = src
+        }
+        tTexSumNs += (t1Ns - t0Ns)
+        tPass1SumNs += (t2Ns - t1Ns)
+        tPass2SumNs += (t3Ns - t2Ns)
+        tOvSumNs += (t4Ns - t3Ns)
+        cpuSumNs += (t4Ns - frameNs)
+    }
+
+    private fun dispatchComputeGalaxy(tSec: Float, dtSec: Float, metrics: AudioAnalyzer.FrameMetrics) {
+        GLES30.glUseProgram(computeProg)
+        GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, particleSsbo)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, audioTex)
+        GLES30.glUniform1i(compUAudio, 0)
+        GLES30.glUniform1f(compUTime, tSec)
+        GLES30.glUniform1f(compUDt, dtSec)
+        GLES30.glUniform1f(compUBass, metrics.bass)
+        GLES30.glUniform1f(compUHigh, metrics.high)
+        GLES30.glUniform1f(compUBeat, metrics.beat)
+        GLES31.glDispatchCompute(NUM_PARTICLES / 64, 1, 1)
+        GLES31.glMemoryBarrier(GLES31.GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT or GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+        GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, 0)
+    }
+
+    private fun drawComputeParticles(pal: ColorPalette.PaletteDef, metrics: AudioAnalyzer.FrameMetrics) {
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
+        GLES30.glUseProgram(particleDrawProg)
+
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, particleSsbo)
+        GLES30.glEnableVertexAttribArray(partAPosVel)
+        GLES30.glVertexAttribPointer(partAPosVel, 4, GLES30.GL_FLOAT, false, 32, 0)
+        GLES30.glEnableVertexAttribArray(partAMeta)
+        GLES30.glVertexAttribPointer(partAMeta, 4, GLES30.GL_FLOAT, false, 32, 16)
+
+        GLES30.glUniform1f(partUResY, screenH.toFloat())
+        GLES30.glUniform1f(partUAspect, screenH.toFloat() / screenW.toFloat())
+        GLES30.glUniform1f(partUBeat, metrics.beat)
+        GLES30.glUniform3f(partUPalA, pal.a[0], pal.a[1], pal.a[2])
+        GLES30.glUniform3f(partUPalB, pal.b[0], pal.b[1], pal.b[2])
+        GLES30.glUniform3f(partUPalC, pal.c[0], pal.c[1], pal.c[2])
+        GLES30.glUniform1f(partUPalMix, if (pal.useOverride) 1f else 0f)
+
+        GLES30.glDrawArrays(GLES30.GL_POINTS, 0, NUM_PARTICLES)
+
+        GLES30.glDisableVertexAttribArray(partAPosVel)
+        GLES30.glDisableVertexAttribArray(partAMeta)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun drawLineOverlay(
+        preset: Int,
+        pal: ColorPalette.PaletteDef,
+        tSec: Float,
+        metrics: AudioAnalyzer.FrameMetrics,
+        tex: ByteArray,
+    ) {
+        val aspect = screenH.toFloat() / screenW.toFloat()
+        val count: Int
+        if (preset == 5) {
+            count = 128
+            for (i in 0 until count) {
+                val xIdx = (i * (AudioAnalyzer.TEX_WIDTH - 1)) / (count - 1)
+                val wl = ((tex[AudioAnalyzer.TEX_WIDTH + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+                val wr = ((tex[AudioAnalyzer.TEX_WIDTH * 2 + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+                lineArr[i * 2] = (wl * 1.15f * aspect).coerceIn(-0.95f, 0.95f)
+                lineArr[i * 2 + 1] = (wr * 1.15f).coerceIn(-0.95f, 0.95f)
+            }
+        } else {
+            count = 96
+            val t0 = tSec * 0.7f
+            for (i in 0 until count) {
+                val frac = i.toFloat() / (count - 1)
+                val s = frac * (2f * Math.PI.toFloat())
+                val xIdx = (frac * (AudioAnalyzer.TEX_WIDTH - 1)).toInt().coerceIn(0, AudioAnalyzer.TEX_WIDTH - 1)
+                val wl = ((tex[AudioAnalyzer.TEX_WIDTH + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+                val w = 1f + 0.35f * wl + 0.25f * metrics.bass
+                val x3 = sin(s * 2f + t0) * 0.62f * w
+                val y3 = cos(s * 3f - t0 * 0.8f) * 0.56f * w
+                val z3 = 1.55f + 0.48f * sin(s * 5f + t0 * 1.2f)
+                lineArr[i * 2] = (x3 / z3) * 1.45f * aspect
+                lineArr[i * 2 + 1] = (y3 / z3) * 1.45f
+            }
+        }
+
+        lineBuf.clear()
+        lineBuf.put(lineArr, 0, count * 2)
+        lineBuf.position(0)
+
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
+        GLES30.glUseProgram(lineProg)
+
+        GLES30.glEnableVertexAttribArray(lineAPos)
+        GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, lineBuf)
+
+        val glowRgb = if (pal.useOverride) pal.b else if (preset == 5) floatArrayOf(0.06f, 0.92f, 0.45f) else floatArrayOf(0.35f, 0.72f, 1.0f)
+        val coreRgb = if (pal.useOverride) pal.c else if (preset == 5) floatArrayOf(0.65f, 1.0f, 0.85f) else floatArrayOf(1.0f, 0.85f, 0.98f)
+        val pulse = 0.75f + 0.5f * metrics.beat
+
+        GLES30.glLineWidth(6.0f)
+        GLES30.glUniform4f(lineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.50f)
+        GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, count)
+
+        GLES30.glLineWidth(2.2f)
+        GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.96f)
+        GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, count)
+
+        GLES30.glDisableVertexAttribArray(lineAPos)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun tickBenchmark(nowNs: Long) {
+        val elapsedNs = nowNs - benchPhaseStartNs
+        val dtNs = nowNs - benchPrevFrameNs
+        benchPrevFrameNs = nowNs
+
+        val warmupNs = if (benchIdx == 0) 1_200_000_000L else 500_000_000L
+        if (elapsedNs >= warmupNs && dtNs > 100_000L) {
+            benchMeasureFrames++
+            benchMeasureSumNs += dtNs
+            if (dtNs < benchMinFrameNs) benchMinFrameNs = dtNs
+            if (dtNs > benchMaxFrameNs) benchMaxFrameNs = dtNs
+        }
+        if (elapsedNs >= warmupNs + 3_000_000_000L) {
+            val avgFps = if (benchMeasureSumNs > 0L) benchMeasureFrames * 1e9 / benchMeasureSumNs else 0.0
+            val minFps = if (benchMaxFrameNs > 0L && benchMaxFrameNs < Long.MAX_VALUE) 1e9 / benchMaxFrameNs else 0.0
+            val avgMs = if (benchMeasureFrames > 0) (benchMeasureSumNs / benchMeasureFrames) / 1e6 else 0.0
+            val row = String.format(
+                "%2d. %-28s avg=%.1f fps  min=%.1f fps  (%.2f ms)",
+                benchIdx + 1, PRESET_NAMES[benchIdx], avgFps, minFps, avgMs
+            )
+            benchLines.add(row)
+            Log.i("VinylVizBench", row)
+
+            benchIdx++
+            if (benchIdx >= PRESET_NAMES.size) {
+                val report = benchLines.joinToString("\n")
+                lastBenchmarkReport = report
+                isBenchmarking = false
+                presetIndex = benchSavedPreset
+                autoCycle = benchSavedAutoCycle
+                engine.mode = benchSavedMode
+                benchOnDone?.invoke(report)
+            } else {
+                presetIndex = benchIdx
+                benchPhaseStartNs = nowNs
+                benchMeasureFrames = 0
+                benchMeasureSumNs = 0L
+                benchMinFrameNs = Long.MAX_VALUE
+                benchMaxFrameNs = 0L
+                benchOnProgress?.invoke("Benchmarking [${benchIdx + 1}/${PRESET_NAMES.size}] ${PRESET_NAMES[benchIdx]}...")
+            }
+        }
+    }
+
+    private fun updatePaletteLutIfNeeded(preset: Int, palIdx: Int, pal: ColorPalette.PaletteDef) {
+        val ver = ColorPalette.albumPaletteVersion
+        if (preset == lastLutPreset && palIdx == lastLutPalIdx && ver == lastAlbumVer) return
+        lastLutPreset = preset
+        lastLutPalIdx = palIdx
+        lastAlbumVer = ver
+
+        val wrapRepeat = !pal.useOverride && when (preset) {
+            2, 3, 4, 5, 11 -> false
+            else -> true
+        }
+
+        palByteBuf.clear()
+        val hsvArr = FloatArray(3)
+        fun smoothstep(e0: Float, e1: Float, x: Float): Float {
+            val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+            return t * t * (3f - 2f * t)
+        }
+        for (i in 0..255) {
+            val t = i / 255f
+            val r: Float
+            val g: Float
+            val b: Float
+            if (pal.useOverride) {
+                val c = ColorPalette.sampleRgb(pal, t)
+                r = c[0]; g = c[1]; b = c[2]
+            } else {
+                when (preset) {
+                    2 -> { // Bars & Waves: cyan -> magenta
+                        r = 0.0f + (1.0f - 0.0f) * t
+                        g = 0.85f + (0.25f - 0.85f) * t
+                        b = 1.0f + (0.65f - 1.0f) * t
+                    }
+                    3 -> { // Fire Storm: dark red -> orange -> yellow
+                        val m1 = smoothstep(0.15f, 0.65f, t)
+                        val m2 = smoothstep(0.65f, 1.0f, t)
+                        val r1 = 0.55f + (1.0f - 0.55f) * m1
+                        val g1 = 0.04f + (0.45f - 0.04f) * m1
+                        val b1 = 0.01f + (0.02f - 0.01f) * m1
+                        r = r1 + (1.0f - r1) * m2
+                        g = g1 + (0.95f - g1) * m2
+                        b = b1 + (0.55f - b1) * m2
+                    }
+                    4 -> { // Ocean Mist: deep blue -> teal -> ice cyan
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.05f + (0.08f - 0.05f) * u
+                            g = 0.45f + (0.85f - 0.45f) * u
+                            b = 0.95f + (0.90f - 0.95f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.08f + (0.55f - 0.08f) * u
+                            g = 0.85f + (0.95f - 0.85f) * u
+                            b = 0.90f + (1.00f - 0.90f) * u
+                        }
+                    }
+                    5 -> { // Phosphor CRT green
+                        r = 0.05f + (0.65f - 0.05f) * t
+                        g = 0.45f + (1.00f - 0.45f) * t
+                        b = 0.25f + (0.85f - 0.25f) * t
+                    }
+                    11 -> { // Matrix emerald -> lime
+                        r = 0.05f + (0.75f - 0.05f) * t
+                        g = 0.95f + (1.00f - 0.95f) * t
+                        b = 0.35f + (0.45f - 0.35f) * t
+                    }
+                    else -> { // HSV rainbow for GL_REPEAT LUT lookups
+                        hsvArr[0] = t * 360f
+                        hsvArr[1] = 0.90f
+                        hsvArr[2] = 1.0f
+                        val c = Color.HSVToColor(hsvArr)
+                        r = Color.red(c) / 255f
+                        g = Color.green(c) / 255f
+                        b = Color.blue(c) / 255f
+                    }
+                }
+            }
+            palByteBuf.put((r * 255f).toInt().coerceIn(0, 255).toByte())
+            palByteBuf.put((g * 255f).toInt().coerceIn(0, 255).toByte())
+            palByteBuf.put((b * 255f).toInt().coerceIn(0, 255).toByte())
+        }
+        palByteBuf.flip()
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, palTex)
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D,
+            GLES30.GL_TEXTURE_WRAP_S,
+            if (wrapRepeat) GLES30.GL_REPEAT else GLES30.GL_CLAMP_TO_EDGE
+        )
+        GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, 256, 1, GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, palByteBuf)
+    }
+
+    private fun drawWarpMesh(posLoc: Int) {
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, meshVbo)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, meshIbo)
+        GLES30.glEnableVertexAttribArray(posLoc)
+        GLES30.glVertexAttribPointer(posLoc, 2, GLES30.GL_FLOAT, false, 0, 0)
+        GLES30.glDrawElements(GLES30.GL_TRIANGLES, MESH_INDEX_COUNT, GLES30.GL_UNSIGNED_SHORT, 0)
+        GLES30.glDisableVertexAttribArray(posLoc)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+    }
+
+    private fun blitFboToScreen(srcFbo: Int, srcTex: Int, srcW: Int, srcH: Int) {
+        if (useGlBlit) {
+            if (!blitChecked) {
+                while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
+            }
+            GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, srcFbo)
+            GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0)
+            GLES30.glInvalidateFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 1, invalidateDefaultColor, 0)
+            val filter = if (srcW == screenW && srcH == screenH) GLES30.GL_NEAREST else GLES30.GL_LINEAR
+            GLES30.glBlitFramebuffer(
+                0, 0, srcW, srcH,
+                0, 0, screenW, screenH,
+                GLES30.GL_COLOR_BUFFER_BIT, filter
+            )
+            GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, 0)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            if (!blitChecked) {
+                blitChecked = true
+                if (GLES30.glGetError() != GLES30.GL_NO_ERROR) {
+                    useGlBlit = false
+                    blitMode = "quadBlit"
+                    drawQuadBlitTex(srcTex)
+                } else {
+                    blitMode = "glBlit"
+                }
+            }
+        } else {
+            drawQuadBlitTex(srcTex)
+        }
+    }
+
+    private fun drawQuadBlitTex(srcTex: Int) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateDefaultColor, 0)
+        GLES30.glViewport(0, 0, screenW, screenH)
+        GLES30.glUseProgram(blitProg)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
+        GLES30.glUniform1i(blitUTex, 0)
+        drawQuad(blitAPos)
+    }
+
+    private fun drawQuad(posLoc: Int) {
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVbo)
+        GLES30.glEnableVertexAttribArray(posLoc)
+        GLES30.glVertexAttribPointer(posLoc, 2, GLES30.GL_FLOAT, false, 0, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glDisableVertexAttribArray(posLoc)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+    }
+
+    private fun buildFbFetchShader(src: String): String? {
+        if (!src.contains("out vec4 fragColor;") || !src.contains("texture(uPrev, vPrevUv).rgb")) return null
+        return src
+            .replaceFirst("#version 300 es", "#version 300 es\n#extension GL_EXT_shader_framebuffer_fetch : require")
+            .replaceFirst("out vec4 fragColor;", "inout vec4 fragColor;")
+            .replace("texture(uPrev, vPrevUv).rgb", "fragColor.rgb")
+    }
+
+    private fun cacheFileFor(keySrc: String): File? {
+        val dir = shaderCacheDir ?: return null
+        val md = MessageDigest.getInstance("SHA-256")
+        val bytes = md.digest("$glRendererStr|$glVersionStr|$keySrc".toByteArray(Charsets.UTF_8))
+        val hex = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            hex.append(Character.forDigit(v ushr 4, 16))
+            hex.append(Character.forDigit(v and 0x0F, 16))
+        }
+        return File(dir, "$hex.bin")
+    }
+
+    private fun loadCachedProgram(keySrc: String): Int {
+        if (!canCacheProgramBinary) return 0
+        val file = cacheFileFor(keySrc) ?: return 0
+        if (!file.exists() || file.length() <= 4L) return 0
+        return try {
+            val raw = file.readBytes()
+            val fmt = ((raw[0].toInt() and 0xFF) shl 24) or
+                ((raw[1].toInt() and 0xFF) shl 16) or
+                ((raw[2].toInt() and 0xFF) shl 8) or
+                (raw[3].toInt() and 0xFF)
+            val len = raw.size - 4
+            val buf = ByteBuffer.allocateDirect(len).order(ByteOrder.nativeOrder())
+            buf.put(raw, 4, len).position(0)
+            val p = GLES30.glCreateProgram()
+            GLES30.glProgramBinary(p, fmt, buf, len)
+            val status = IntArray(1)
+            GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, status, 0)
+            if (status[0] == GLES30.GL_TRUE) {
+                shaderCacheHits++
+                p
+            } else {
+                GLES30.glDeleteProgram(p)
+                file.delete()
+                0
+            }
+        } catch (_: Exception) {
+            file.delete()
+            0
+        }
+    }
+
+    private fun saveCachedProgram(prog: Int, keySrc: String) {
+        if (!canCacheProgramBinary) return
+        val file = cacheFileFor(keySrc) ?: return
+        try {
+            val lenArr = IntArray(1)
+            GLES30.glGetProgramiv(prog, GLES30.GL_PROGRAM_BINARY_LENGTH, lenArr, 0)
+            val len = lenArr[0]
+            if (len <= 0) return
+            val buf = ByteBuffer.allocateDirect(len).order(ByteOrder.nativeOrder())
+            val outLen = IntArray(1)
+            val fmtArr = IntArray(1)
+            GLES30.glGetProgramBinary(prog, len, outLen, 0, fmtArr, 0, buf)
+            val actualLen = outLen[0]
+            if (actualLen <= 0 || actualLen > len) return
+            val out = ByteArray(4 + actualLen)
+            val fmt = fmtArr[0]
+            out[0] = (fmt ushr 24).toByte()
+            out[1] = (fmt ushr 16).toByte()
+            out[2] = (fmt ushr 8).toByte()
+            out[3] = fmt.toByte()
+            buf.position(0)
+            buf.get(out, 4, actualLen)
+            file.writeBytes(out)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val id = GLES30.glCreateShader(type)
+        GLES30.glShaderSource(id, src)
+        GLES30.glCompileShader(id)
+        val status = IntArray(1)
+        GLES30.glGetShaderiv(id, GLES30.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            throw RuntimeException("Shader compile error: ${GLES30.glGetShaderInfoLog(id)}")
+        }
+        return id
+    }
+
+    private fun linkProgram(vs: String, fs: String): Int {
+        shaderCacheTotal++
+        val keySrc = "$vs\n$fs"
+        val cached = loadCachedProgram(keySrc)
+        if (cached != 0) return cached
+
+        val v = compileShader(GLES30.GL_VERTEX_SHADER, vs)
+        val f = compileShader(GLES30.GL_FRAGMENT_SHADER, fs)
+        val p = GLES30.glCreateProgram()
+        GLES30.glAttachShader(p, v)
+        GLES30.glAttachShader(p, f)
+        if (canCacheProgramBinary) {
+            GLES30.glProgramParameteri(p, GLES30.GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GLES30.GL_TRUE)
+        }
+        GLES30.glLinkProgram(p)
+        GLES30.glDeleteShader(v)
+        GLES30.glDeleteShader(f)
+        val status = IntArray(1)
+        GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, status, 0)
+        if (status[0] == 0) {
+            val err = GLES30.glGetProgramInfoLog(p)
+            GLES30.glDeleteProgram(p)
+            throw RuntimeException("Program link error: $err")
+        }
+        if (canCacheProgramBinary) saveCachedProgram(p, keySrc)
+        return p
+    }
+}
+
+private const val VS_QUAD = """#version 300 es
+in vec2 aPos;
+out highp vec2 vUv;
+void main() {
+    vUv = aPos * 0.5 + 0.5;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+private const val FS_BLIT = """#version 300 es
+precision mediump float;
+in highp vec2 vUv;
+uniform sampler2D uTex;
+out vec4 fragColor;
+void main() {
+    fragColor = texture(uTex, vUv);
+}
+"""
+
+private const val VS_LINE = """#version 300 es
+in vec2 aPos;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+private const val FS_LINE = """#version 300 es
+precision mediump float;
+uniform vec4 uColor;
+out vec4 fragColor;
+void main() {
+    fragColor = uColor;
+}
+"""
+
+private const val CS_PARTICLES = """#version 310 es
+layout(local_size_x = 64) in;
+struct Particle {
+    vec4 posVel; // xy = norm pos (-1..1), zw = vel
+    vec4 meta;   // x = hue, y = size, z = life, w = band
+};
+layout(std430, binding = 0) buffer Particles {
+    Particle p[];
+};
+uniform sampler2D uAudio;
+uniform float uTime;
+uniform float uDt;
+uniform float uBass;
+uniform float uHigh;
+uniform float uBeat;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    Particle pt = p[idx];
+    vec2 pos = pt.posVel.xy;
+    vec2 vel = pt.posVel.zw;
+
+    float r = max(length(pos), 0.02);
+    vec2 dir = pos / r;
+    vec2 tang = vec2(-dir.y, dir.x);
+
+    float spec = textureLod(uAudio, vec2(pt.meta.w, 0.16), 0.0).r;
+    float swirl = (0.45 + uBass * 1.4 + spec * 1.2) / (0.35 + r);
+    vec2 acc = tang * swirl - pos * (0.28 - 0.55 * uBeat) + dir * (spec * 0.45 + uBeat * 0.6);
+
+    vel = vel * 0.94 + acc * uDt;
+    pos += vel * uDt;
+
+    if (length(pos) > 1.35 || pt.meta.z > 1.0) {
+        float a = float(idx) * 2.3999632 + uTime * 0.9;
+        float rad = 0.03 + 0.18 * fract(float(idx) * 0.6180339);
+        pos = vec2(cos(a), sin(a)) * rad;
+        vel = vec2(-sin(a), cos(a)) * (0.15 + 0.35 * spec);
+        pt.meta.z = 0.0;
+    } else {
+        pt.meta.z += uDt * (0.09 + 0.12 * uHigh);
+    }
+
+    pt.posVel = vec4(pos, vel);
+    p[idx] = pt;
+}
+"""
+
+private const val VS_PARTICLE = """#version 300 es
+precision mediump float;
+in vec4 aPosVel;
+in vec4 aMeta;
+uniform float uResY;
+uniform float uAspect;
+uniform float uBeat;
+uniform vec3 uPalA;
+uniform vec3 uPalB;
+uniform vec3 uPalC;
+uniform float uPalMix;
+out vec4 vColor;
+
+vec3 hsv(float h, float s, float v) {
+    vec3 p = abs(fract(vec3(h) + vec3(1.0, 2.0/3.0, 1.0/3.0)) * 6.0 - 3.0);
+    return v * mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), s);
+}
+vec3 pal(float t) {
+    float x = clamp(t, 0.0, 1.0);
+    return x < 0.5 ? mix(uPalA, uPalB, x * 2.0) : mix(uPalB, uPalC, (x - 0.5) * 2.0);
+}
+
+void main() {
+    vec2 screenPos = vec2(aPosVel.x * uAspect, aPosVel.y);
+    gl_Position = vec4(screenPos, 0.0, 1.0);
+    float speed = length(aPosVel.zw);
+    gl_PointSize = clamp(aMeta.y * (0.85 + speed * 0.8 + uBeat * 0.7), 2.0, 11.0) * (uResY / 720.0);
+    vec3 nativeCol = hsv(fract(aMeta.x + length(aPosVel.xy) * 0.25), 0.88, 1.0);
+    vec3 finalCol = mix(nativeCol, pal(aMeta.w) * 1.15, uPalMix);
+    float alpha = (0.35 + 0.45 * sin(aMeta.z * 3.14159)) * (0.75 + 0.45 * uBeat);
+    vColor = vec4(finalCol, clamp(alpha, 0.1, 1.0));
+}
+"""
+
+private const val FS_PARTICLE = """#version 300 es
+precision mediump float;
+in vec4 vColor;
+out vec4 fragColor;
+void main() {
+    vec2 d = gl_PointCoord - 0.5;
+    float r2 = dot(d, d);
+    if (r2 > 0.25) discard;
+    float glow = exp(-r2 * 14.0);
+    fragColor = vec4(vColor.rgb * glow, vColor.a * glow);
+}
+"""
+
+private const val VS_WARP = """#version 300 es
+precision mediump float;
+in vec2 aPos;
+uniform vec2 uRes;
+uniform highp float uTime;
+uniform float uBass;
+uniform float uMid;
+uniform float uHigh;
+uniform float uBeat;
+uniform int uWarpMode;
+uniform float uWarpZoom;
+uniform float uWarpParam;
+out highp vec2 vUv;
+out highp vec2 vPrevUv;
+out mediump vec2 vFlow;
+
+void main() {
+    highp vec2 uv = aPos * 0.5 + 0.5;
+    vUv = uv;
+    vFlow = vec2(0.0);
+    highp vec2 p = uv - 0.5;
+    if (uWarpMode == 0) {
+        float zoom = 0.975 - 0.025 * uBass - 0.015 * uBeat;
+        float rot = 0.014 * sin(uTime * 0.6) + 0.02 * (uHigh - uBass);
+        float c = cos(rot), s = sin(rot);
+        vPrevUv = vec2(c * p.x - s * p.y, s * p.x + c * p.y) * zoom + 0.5
+                + vec2(sin(p.y * 8.0 + uTime) * 0.002, cos(p.x * 8.0 - uTime) * 0.002);
+    } else if (uWarpMode == 1) {
+        vPrevUv = p * uWarpZoom + 0.5;
+    } else if (uWarpMode == 2) {
+        vPrevUv = vec2(uv.x, uv.y + uWarpZoom);
+    } else if (uWarpMode == 3) {
+        float n = sin(uv.x * 24.0 + uTime * 3.0) * cos(uv.y * 14.0 - uTime * 4.5);
+        vPrevUv = vec2(uv.x + n * 0.004 * (0.5 + uBass), uv.y - 0.008 - 0.006 * uBass);
+    } else if (uWarpMode == 4) {
+        vPrevUv = vec2(uv.x - p.y * 0.003, uv.y + p.x * 0.002) * 0.992 + 0.004;
+    } else if (uWarpMode == 7) {
+        vec2 pa = p * vec2(uRes.x / uRes.y, 1.0);
+        float t = uTime * 0.55;
+        vec2 q = vec2(
+            sin(pa.y * 4.2 + t + uBass * 1.6) + cos(pa.x * 3.4 - t),
+            cos(pa.x * 4.0 - t + uMid * 1.6) - sin(pa.y * 3.1 + t)
+        ) * 0.55;
+        vFlow = q;
+        vPrevUv = uv + (q - pa) * 0.005;
+    } else if (uWarpMode == 8) {
+        float r = length(p);
+        float swirl = 0.025 * sin(r * 10.0 - uTime * 1.4);
+        float zoom = 0.968 - 0.02 * uBass;
+        float c = cos(swirl), s = sin(swirl);
+        vPrevUv = vec2(p.x * c - p.y * s, p.x * s + p.y * c) * zoom + 0.5;
+    } else if (uWarpMode == 9) {
+        float c = cos(uWarpParam), s = sin(uWarpParam);
+        vPrevUv = vec2(c * p.x - s * p.y, s * p.x + c * p.y) * uWarpZoom + 0.5;
+    } else {
+        vPrevUv = uv;
+    }
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+private const val COMMON_HEADER = """#version 300 es
+precision mediump float;
+in highp vec2 vUv;
+in highp vec2 vPrevUv;
+in mediump vec2 vFlow;
+uniform sampler2D uAudio;
+uniform sampler2D uPrev;
+uniform sampler2D uPalTex;
+uniform vec2 uRes;
+uniform highp float uTime;
+uniform float uBass;
+uniform float uMid;
+uniform float uHigh;
+uniform float uBeat;
+uniform float uPalMix;
+out vec4 fragColor;
+
+float fft(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.16)).r; }
+float waveL(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.50)).r - 0.5; }
+float waveR(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.83)).r - 0.5; }
+vec3 palCol(float hNative, float tPal, float lum) {
+    float x = uPalMix > 0.5 ? clamp(tPal, 0.0, 1.0) : hNative;
+    return texture(uPalTex, vec2(x, 0.5)).rgb * lum;
+}
+"""
+
+private val PRESET_SHADERS = arrayOf(
+    // 0: MilkDrop Plasma Warp
+    COMMON_HEADER + """
+void main() {
+    float r = length(vUv - 0.5);
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.92;
+
+    float w = waveL(vUv.x) * (0.45 + uBass * 0.35);
+    float w2 = waveR(vUv.x) * (0.45 + uMid * 0.35);
+    float glow1 = 0.0055 / (abs(vUv.y - 0.5 - w) + 0.002);
+    float glow2 = 0.0055 / (abs(vUv.y - 0.5 - w2) + 0.002);
+    float ring = smoothstep(0.018, 0.0, abs(r - (0.18 + 0.15 * fft(0.15) + 0.06 * uBeat)));
+
+    float palScale = mix(1.0, 1.1, uPalMix);
+    vec3 c1 = palCol(0.82 + 0.15 * sin(uTime * 0.4 + vUv.x * 2.0), vUv.x, palScale);
+    vec3 c2 = palCol(0.48 + 0.15 * cos(uTime * 0.3 - vUv.x * 2.0), 1.0 - vUv.x, palScale);
+    vec3 rc = palCol(uTime * 0.12, 0.5 + 0.5 * sin(uTime), mix(1.0, 1.3, uPalMix));
+    vec3 ink = c1 * glow1 * 0.7 + c2 * glow2 * 0.7 + rc * ring * 1.4;
+    fragColor = vec4(clamp(prevCol + ink * 0.55, 0.0, 1.0), 1.0);
+}
+""",
+    // 1: WMP Alchemy Nebula (branchless D6 planar dihedral fold + uPalTex)
+    COMMON_HEADER + """
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = length(p);
+    float ca = cos(uTime * 0.18), sa = sin(uTime * 0.18);
+    vec2 k = abs(vec2(ca * p.x - sa * p.y, sa * p.x + ca * p.y));
+    const vec2 n30 = vec2(0.5, -0.8660254);
+    k -= 2.0 * min(0.0, dot(k, n30)) * n30;
+    k.y = abs(k.y);
+
+    float f1 = fft(clamp(r * 0.8, 0.0, 1.0));
+    float v1 = sin(k.x * 7.0 + uTime * 1.2 + uBass * 3.0) + cos(k.y * 8.0 - uTime * 0.9 + uMid * 3.0);
+    float v2 = sin((k.x + k.y) * 5.5 - uTime * 1.4 + f1 * 6.0);
+    float val = 0.5 + 0.5 * sin(v1 + v2);
+
+    float lum = 0.25 + 0.85 * f1 + 0.3 * uBeat;
+    vec3 col = palCol(0.68 + val * 0.35 + uTime * 0.04 + uHigh * 0.2, val, lum * mix(1.0, 1.15, uPalMix));
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.78;
+    fragColor = vec4(clamp(mix(prevCol, col, 0.42), 0.0, 1.0), 1.0);
+}
+""",
+    // 2: WMP Bars & Waves
+    COMMON_HEADER + """
+void main() {
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.72;
+    float bands = 32.0;
+    float bx = floor(vUv.x * bands) / bands;
+    float inBar = fract(vUv.x * bands);
+    float maskX = step(0.14, inBar) * step(inBar, 0.86);
+    float amp = fft(bx + 0.015) * 0.72 + 0.02;
+
+    float yBase = 0.12;
+    float barMask = step(yBase, vUv.y) * step(vUv.y, yBase + amp) * maskX;
+    float seg = step(0.18, fract((vUv.y - yBase) * 48.0));
+    float grad = clamp((vUv.y - yBase) / 0.68, 0.0, 1.0);
+    vec3 barLut = palCol(grad, grad, mix(1.0, 1.0 + uBeat * 0.35, uPalMix));
+    vec3 barCol = mix(barLut, mix(barLut, vec3(1.0, 0.92, 0.3), uBeat * 0.45), 1.0 - uPalMix);
+
+    float wY = 0.78 + waveL(vUv.x) * 0.22;
+    float waveGlow = 0.0035 / (abs(vUv.y - wY) + 0.0018);
+    vec3 wCol = mix(vec3(0.25, 0.95, 1.0), palCol(vUv.x, vUv.x, 1.15), uPalMix);
+    vec3 col = prevCol * 0.55 + barCol * barMask * seg * 0.95 + wCol * waveGlow * 0.45;
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 3: WMP Fire Storm
+    COMMON_HEADER + """
+void main() {
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.89;
+
+    float spec = fft(abs(vUv.x - 0.5) * 2.0);
+    float w = abs(waveL(vUv.x)) * (0.25 + 0.3 * uBass);
+    float flameBase = smoothstep(0.26 + spec * 0.52 + w, 0.0, vUv.y);
+    float tongue = 0.5 + 0.5 * sin(vUv.x * 34.0 + uTime * 5.0 + sin(vUv.y * 12.0 - uTime * 7.0));
+    float heat = clamp(flameBase * (0.55 + 0.65 * tongue) + uBeat * 0.16 * (1.0 - vUv.y), 0.0, 1.0);
+
+    vec3 fireCol = palCol(heat, heat, mix(1.0, heat * 1.4, uPalMix));
+    fragColor = vec4(clamp(max(prevCol * 0.92, fireCol * 0.85), 0.0, 1.0), 1.0);
+}
+""",
+    // 4: WMP Ocean Mist
+    COMMON_HEADER + """
+void main() {
+    highp vec2 uv = vUv;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.90;
+
+    float y0 = 0.25 + 0.12 * sin(uv.x * 5.0 + uTime * 0.9) + waveL(uv.x) * (0.18 + uBass * 0.2);
+    float y1 = 0.50 + 0.14 * cos(uv.x * 7.0 - uTime * 1.1) + waveR(uv.x) * (0.18 + uMid * 0.2);
+    float y2 = 0.72 + 0.10 * sin(uv.x * 9.0 + uTime * 1.5) + (fft(uv.x) - 0.3) * 0.18;
+
+    float g0 = 0.005 / (abs(uv.y - y0) + 0.003);
+    float g1 = 0.005 / (abs(uv.y - y1) + 0.003);
+    float g2 = 0.004 / (abs(uv.y - y2) + 0.003);
+
+    vec3 mist = palCol(0.05, 0.15, mix(1.0, 1.0, uPalMix)) * g0 * 0.65
+              + palCol(0.50, 0.55, mix(1.0, 1.1, uPalMix)) * g1 * 0.65
+              + palCol(0.95, 0.90, mix(1.0, 1.2, uPalMix)) * g2 * 0.55;
+    fragColor = vec4(clamp(prevCol + mist * (0.45 + 0.35 * uBeat), 0.0, 1.0), 1.0);
+}
+""",
+    // 5: WMP Phosphor Scope (background feedback + graticule; crisp XY beam drawn on top)
+    COMMON_HEADER + """
+void main() {
+    vec2 aspect = vec2(uRes.x / uRes.y, 1.0);
+    vec2 uv = (vUv - 0.5) * aspect;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.84;
+
+    vec2 grid = abs(fract(uv * 5.0 + 0.5) - 0.5);
+    float gLine = smoothstep(0.025, 0.0, min(grid.x, grid.y)) * 0.06;
+    vec3 bg = mix(vec3(0.0, gLine * 0.7, gLine * 0.35), palCol(0.2, 0.2, gLine * 2.0), uPalMix);
+
+    float barDist = abs(vUv.y - 0.1 - waveL(vUv.x) * 0.14);
+    vec3 waveBar = mix(vec3(0.1, 0.95, 0.55), palCol(vUv.x, vUv.x, 1.1), uPalMix) * (0.0022 / (barDist + 0.0016)) * 0.42;
+    fragColor = vec4(clamp(max(prevCol, bg) + waveBar, 0.0, 1.0), 1.0);
+}
+""",
+    // 6: WMP Battery Kaleidoscope (branchless D10 planar dihedral fold + uPalTex)
+    COMMON_HEADER + """
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = length(p);
+    float ca = cos(uTime * 0.25), sa = sin(uTime * 0.25);
+    vec2 q = abs(vec2(ca * p.x - sa * p.y, sa * p.x + ca * p.y));
+    const vec2 n54 = vec2(0.8090170, -0.5877853);
+    const vec2 n18 = vec2(0.3090170, -0.9510565);
+    q -= 2.0 * min(0.0, dot(q, n54)) * n54;
+    q -= 2.0 * min(0.0, dot(q, n18)) * n18;
+    q.y = abs(q.y);
+
+    float cell = sin(q.x * 18.0 - uTime * 2.2) * cos(q.y * 18.0 + uTime * 1.7);
+    float ring = smoothstep(0.04, 0.0, abs(fract(r * 4.5 - uTime * 0.5 - uBass * 0.4) - 0.5) - 0.12);
+    float spec = fft(clamp(r * 1.1, 0.0, 1.0));
+    float energy = clamp((0.5 + 0.5 * cell) * (0.35 + spec * 1.1) + ring * (0.4 + 0.5 * uBeat), 0.0, 1.0);
+
+    vec3 col = palCol(r * 0.7 + (q.y / max(r, 0.01)) * 1.5 - uTime * 0.08, fract(r * 1.3 + cell * 0.3), energy * mix(1.0, 1.25, uPalMix));
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.72;
+    fragColor = vec4(clamp(mix(prevCol, col, 0.55), 0.0, 1.0), 1.0);
+}
+""",
+    // 7: WMP Ambience Liquid (step-1 flow offloaded to VS_WARP vFlow + uPalTex)
+    COMMON_HEADER + """
+void main() {
+    float t = uTime * 0.55;
+    vec2 q = vec2(
+        sin(vFlow.y * 3.0 + t) + cos(vFlow.x * 2.6 - t),
+        cos(vFlow.x * 3.2 - t) - sin(vFlow.y * 2.5 + t)
+    ) * 0.55;
+    float d = length(q);
+    float f = fft(clamp(d * 0.7, 0.0, 1.0));
+    float lum = clamp(0.25 + 0.65 * (1.0 - smoothstep(0.1, 1.2, d)) + f * 0.6 + uBeat * 0.25, 0.0, 1.0);
+    vec3 col = palCol(0.55 + q.x * 0.35 + uHigh * 0.2, clamp(d * 0.8, 0.0, 1.0), lum * mix(1.0, 1.2, uPalMix));
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.84;
+    fragColor = vec4(clamp(mix(prevCol, col, 0.38), 0.0, 1.0), 1.0);
+}
+""",
+    // 8: Winamp Geiss Classic (swirl warp offloaded to VS_WARP + uPalTex)
+    COMMON_HEADER + """
+void main() {
+    vec2 p = vUv - 0.5;
+    float r = length(p);
+    float a = atan(p.y, p.x);
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.93;
+
+    float angNorm = fract(a / 6.2831853 + 0.5);
+    float waveR0 = 0.22 + waveL(angNorm) * (0.28 + 0.25 * uBass);
+    float glow = 0.006 / (abs(r - waveR0) + 0.0025);
+    float waveGlow = 0.003 / (abs(vUv.y - 0.5 - waveR(vUv.x) * 0.35) + 0.002);
+
+    float lum = mix(1.0, 1.15, uPalMix);
+    vec3 ink = palCol(angNorm + uTime * 0.1, angNorm, lum) * glow * 0.65
+             + palCol(uTime * 0.25 + 0.5, vUv.x, mix(1.0, 1.1, uPalMix)) * waveGlow * 0.55;
+    fragColor = vec4(clamp(prevCol + ink * 0.52, 0.0, 1.0), 1.0);
+}
+""",
+    // 9: Winamp AVS 3D Knot (rotation warp in VS_WARP + uPalTex)
+    COMMON_HEADER + """
+void main() {
+    vec2 p = vUv - 0.5;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.89;
+    float lp = length(p);
+    float aura = smoothstep(0.45, 0.05, lp) * fft(lp) * 0.10;
+    vec3 bg = palCol(uTime * 0.08, lp * 1.8, 1.0) * aura;
+    fragColor = vec4(clamp(prevCol + bg, 0.0, 1.0), 1.0);
+}
+""",
+    // 10: Winamp MilkDrop Mandala (Chebyshev double-angle petals/star + squaring + uPalTex)
+    COMMON_HEADER + """
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = length(p);
+    vec2 v = p / max(r, 0.0001);
+    float a = atan(p.y, p.x);
+    float c2 = v.x * v.x - v.y * v.y;
+    float s2 = 2.0 * v.x * v.y;
+    float c4 = c2 * c2 - s2 * s2;
+    float s4 = 2.0 * c2 * s2;
+    float s8 = 2.0 * c4 * s4;
+    float c8 = c4 * c4 - s4 * s4;
+    float petals = (s8 * cos(uTime * 1.1) + c8 * sin(uTime * 1.1)) * 0.08 * (0.5 + uBass);
+    float spec = fft(clamp(r * 0.9, 0.0, 1.0));
+    float ring1 = smoothstep(0.025, 0.0, abs(r - (0.22 + petals + spec * 0.22)));
+    float ring2 = smoothstep(0.020, 0.0, abs(r - (0.42 - petals + waveL(fract(a / 6.283)) * 0.15)));
+    float cx = abs(c4 * cos(uTime * 0.7) + s4 * sin(uTime * 0.7));
+    float cx2 = cx * cx;
+    float cx4 = cx2 * cx2;
+    float star = (cx4 * cx4) * smoothstep(0.55, 0.05, r) * (0.4 + uBeat);
+
+    vec3 ink = palCol(a / 6.283 + uTime * 0.08, clamp(r * 1.4, 0.0, 1.0), mix(1.0, 1.2, uPalMix))
+             * (ring1 * 1.1 + ring2 * 0.9 + star * 0.8);
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.86;
+    fragColor = vec4(clamp(prevCol + ink * 0.55, 0.0, 1.0), 1.0);
+}
+""",
+    // 11: Winamp AVS Matrix Spectrum
+    COMMON_HEADER + """
+void main() {
+    highp vec2 uv = vUv;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.82;
+    float cols = 40.0;
+    float cx = floor(uv.x * cols) / cols;
+    float inCol = fract(uv.x * cols);
+    float amp = fft(cx + 0.01);
+    float rain = fract(uv.y * 12.0 + uTime * (1.2 + amp * 2.5) + sin(cx * 31.0));
+    float bar = step(uv.y, 0.1 + amp * 0.85) * step(0.18, inCol) * step(inCol, 0.82);
+    float cell = step(0.25, fract(uv.y * 28.0));
+    float lum = bar * cell * (0.45 + 0.65 * (1.0 - rain) + 0.35 * uBeat);
+
+    vec3 col = palCol(amp, clamp(amp + cx * 0.25, 0.0, 1.0), lum * mix(1.0, 1.25, uPalMix));
+    fragColor = vec4(clamp(prevCol * 0.72 + col * 0.9, 0.0, 1.0), 1.0);
+}
+""",
+    // 12: MilkDrop Hyperspace Tunnel
+    COMMON_HEADER + """
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = max(length(p), 0.015);
+    float a = atan(p.y, p.x);
+    float z = 0.35 / r + uTime * (1.2 + uBass * 2.5);
+    float u = fract(a / 6.2831853 + 0.5 + 0.06 * sin(z * 0.6));
+    float spec = fft(abs(u - 0.5) * 2.0);
+    float grid = abs(fract(z * 1.5) - 0.5);
+    float spoke = abs(fract(u * 16.0) - 0.5);
+    float line = smoothstep(0.06, 0.0, min(grid, spoke));
+    float mask = (line + spec * 0.85) * smoothstep(0.01, 0.28, r);
+    vec3 tunnelCol = palCol(z * 0.08 + 0.55 + uHigh * 0.2, fract(z * 0.12), mix(1.0, 1.15, uPalMix)) * mask;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.72;
+    fragColor = vec4(clamp(prevCol * 0.5 + tunnelCol * (0.75 + 0.5 * uBeat), 0.0, 1.0), 1.0);
+}
+""",
+    // 13: Vinyl Groove Radial (pow5 -> squaring + uPalTex)
+    COMMON_HEADER + """
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = length(p);
+    float a = atan(p.y, p.x);
+    float normA = fract(a / 6.2831853 + 0.5);
+    float spec = fft(abs(normA - 0.5) * 2.0);
+
+    vec3 col = vec3(0.02, 0.015, 0.03);
+    if (r < 0.28) {
+        float groove = 0.5 + 0.5 * sin(r * 280.0);
+        float sh = max(0.0, cos(a * 2.0 - uTime * 1.8));
+        float sh2 = sh * sh;
+        float sheen = (sh2 * sh2 * sh) * 0.22;
+        col = vec3(0.05 + groove * 0.04 + sheen);
+        if (r < 0.095) {
+            float lblAng = a - uTime * 2.2;
+            float stripe = step(0.0, sin(lblAng * 2.0)) * 0.15;
+            vec3 lbl = mix(vec3(0.95, 0.38 + stripe, 0.12), palCol(0.5 + 0.5 * sin(lblAng), 0.5 + 0.5 * sin(lblAng), 1.0), uPalMix);
+            col = lbl * (0.8 + 0.3 * uBeat);
+        }
+        if (r < 0.016) col = vec3(0.02);
+    } else {
+        float outerR = 0.29 + spec * 0.30;
+        float bar = smoothstep(0.012, 0.0, r - outerR) * step(0.285, r);
+        float ray = 0.5 + 0.5 * cos(normA * 64.0 * 6.28318);
+        vec3 barCol = palCol(0.04 + spec * 0.32 + uTime * 0.03, clamp(spec, 0.0, 1.0), mix(1.0, 1.15, uPalMix));
+        col += barCol * bar * (0.55 + 0.45 * smoothstep(0.2, 0.8, ray));
+        float shock = smoothstep(0.014, 0.0, abs(r - (0.30 + fract(uTime * 0.8) * 0.35))) * uBeat;
+        col += mix(vec3(0.0, 0.9, 1.0), palCol(0.9, 0.9, 1.2), uPalMix) * shock * 0.6;
+    }
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.65;
+    fragColor = vec4(clamp(max(col, prevCol * 0.85), 0.0, 1.0), 1.0);
+}
+""",
+    // 14: GLES 3.2 Compute Galaxy backdrop vortex (rotation warp in VS_WARP + uPalTex)
+    COMMON_HEADER + """
+void main() {
+    float r = length(vUv - 0.5);
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.88;
+    float core = exp(-r * 7.5) * (0.28 + 0.45 * uBeat);
+    vec3 nebula = palCol(uTime * 0.05 + r, r * 2.0, core * mix(1.0, 1.4, uPalMix));
+    fragColor = vec4(clamp(prevCol + nebula * 0.35, 0.0, 1.0), 1.0);
+}
+"""
+)

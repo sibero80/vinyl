@@ -1,0 +1,14 @@
+[Unit]
+Description=VinylBridge USB Gadget + Audio/LED Daemon
+After=bluetooth.service bluealsa.service network-online.target
+Wants=bluealsa.service
+
+[Service]
+Type=simple
+Nice=-10
+ExecStart=/opt/vinyl-bridge/setup-usb-gadget.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- VID 0x1209 (4617), PID 0x5649 (22089) = VinylBridge (Pi Zero W / Pico 2 W) -->
+    <usb-device vendor-id="4617" product-id="22089" />
+</resources>
