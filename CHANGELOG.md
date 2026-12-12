@@ -2,6 +2,13 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [3.8.0] - 2026-12-12
+### Changed & Fixed
+- **Playback-Head-Synced Audio Pipeline (`AudioEngine.kt`):** Decoupled DSP analysis from blocking `AudioTrack.write` (`85 ms` buffer bursts) using a `32768`-frame PCM mirror ring tapped by a steady 512-frame (`10.67 ms`) feed loop locked to interpolated `AudioTrack.playbackHeadPosition` with `+50 ms` pipeline lookahead (+ `avSyncMs` calibration), eliminating early/late A/V skew and skipped FFT blocks.
+- **4-Genre Verified Stem & Melody DSP (`AudioAnalyzer.kt`):** Added temporal HPSS harmonic filtering (`45 ms` EMA) with upper-voice prominence (`305–1828 Hz`) for accurate melody pitch tracking, peak-picked & refractory-gated Kick (`47–117 Hz`) and broadband wire+body Snare detectors, and refined `1x+2x+3x+4x` autocorrelation BPM lock validated across Funk (`120`), House (`128`), Rock (`104`), and Jazz (`82 BPM`).
+- **Async Double-Buffered PBO Probe & Crisp Structured Stem Visuals (`VisualizerRenderer.kt`):** Upgraded `sampleVisualProbe()` to asynchronous `GL_PIXEL_PACK_BUFFER` reads (maintaining full ~60 FPS during trace capture) and redesigned Presets #27 (*Stem: Melody Constellation*) & #28 (*Stem: 4-Instrument Stage*) with dark calm resting contrast (`prev * 0.70`), explosive Kick pulses, razor-sharp Snare flashes, and a dominant pitch/pan Hero Melody orb.
+- **Harness & Telemetry Fixes (`MainActivity.kt`, `tools/eval_reactivity.py`):** Exposed `bufMs` and `tracing` in `dumpsys`, fixed `shlex.quote` multi-word `--es dsp_profile` quoting, and replaced `logcat` trace-completion polling with reliable `dumpsys` status checks.
+
 ## [3.7.0] - 2026-12-12
 ### Added
 - **Audio-Visual Observability & Trace Recorder (`AudioEngine.kt`, `VisualizerRenderer.kt`):**

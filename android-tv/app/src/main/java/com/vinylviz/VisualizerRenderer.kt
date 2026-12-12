@@ -227,7 +227,9 @@ class VisualizerRenderer(
     private var pmTex = 0
     private var probeFbo = 0
     private var probeTex = 0
-    private val probeBuf = ByteBuffer.allocateDirect(PROBE_W * PROBE_H * 4)
+    private val probePbo = IntArray(2)
+    private var probePboIdx = 0
+    private var probePboPrimed = false
     private val prevProbeRgb = FloatArray(PROBE_W * PROBE_H * 3)
     private var probeInitialized = false
     private var visLumaMean = 0f
@@ -246,6 +248,16 @@ class VisualizerRenderer(
     private var traceEndNs = 0L
     private var traceFrames = 0
     private var traceFilePath = ""
+    private var hasPendingTraceRow = false
+    private var pendWallMs = 0.0
+    private var pendDtMs = 0f
+    private var pendPreset = 0
+    private var pendSrc = ""
+    private var pendDemoSec = -1f
+    private var pendExtSec = -1f
+    private var pendBufMs = 0f
+    private var pendRawRms = 0f
+    private var pendMetrics = AudioAnalyzer.FrameMetrics(0f, 0f, 0f, 0f, 0f)
 
     private val tlKick = FloatArray(TL_LEN)
     private val tlSnare = FloatArray(TL_LEN)
@@ -559,6 +571,16 @@ class VisualizerRenderer(
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        GLES30.glGenBuffers(2, probePbo, 0)
+        val byteCount = PROBE_W * PROBE_H * 4
+        for (i in 0..1) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, probePbo[i])
+            GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, byteCount, null, GLES30.GL_STREAM_READ)
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        probePboIdx = 0
+        probePboPrimed = false
     }
 
     private fun setupProbeFbo() {
@@ -585,6 +607,16 @@ class VisualizerRenderer(
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        GLES30.glGenBuffers(2, probePbo, 0)
+        val byteCount = PROBE_W * PROBE_H * 4
+        for (i in 0..1) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, probePbo[i])
+            GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, byteCount, null, GLES30.GL_STREAM_READ)
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        probePboIdx = 0
+        probePboPrimed = false
     }
 
     private fun setupFbosForQuality(quality: Int) {
@@ -977,8 +1009,8 @@ class VisualizerRenderer(
             18 -> 0.988f - 0.032f * metrics.kick
             21 -> 0.968f - 0.038f * metrics.kick
             24 -> 0.992f - 0.028f * metrics.kick
-            26 -> 0.978f - 0.032f * metrics.kick
-            27 -> 0.980f - 0.030f * metrics.kick
+            26 -> 0.996f - 0.044f * metrics.kick
+            27 -> 0.996f - 0.042f * metrics.kick
             2 -> -0.002f - 0.006f * metrics.kick
             11 -> 0.008f + 0.006f * metrics.kick
             9 -> 0.972f - 0.026f * metrics.kick
@@ -1162,13 +1194,14 @@ class VisualizerRenderer(
         val glowRgb = if (pal.useOverride) pal.b else if (preset == 5 || preset == 17) floatArrayOf(0.06f, 0.92f, 0.45f) else floatArrayOf(0.35f, 0.72f, 1.0f)
         val coreRgb = if (pal.useOverride) pal.c else if (preset == 5 || preset == 17) floatArrayOf(0.65f, 1.0f, 0.85f) else floatArrayOf(1.0f, 0.85f, 0.98f)
         val pulse = 0.75f + 0.5f * metrics.beat
+        val lineGain = if (preset == 27) (0.15f + 0.85f * metrics.melodyStrength) else 1f
 
         GLES30.glLineWidth(if (preset == 17) 4.0f else 6.0f)
-        GLES30.glUniform4f(lineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.50f)
+        GLES30.glUniform4f(lineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.50f * lineGain)
         GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, count)
 
         GLES30.glLineWidth(if (preset == 17) 1.8f else 2.2f)
-        GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.96f)
+        GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.96f * lineGain)
         GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, count)
 
         GLES30.glDisableVertexAttribArray(lineAPos)
@@ -1471,61 +1504,80 @@ class VisualizerRenderer(
             0, 0, PROBE_W, PROBE_H,
             GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_LINEAR
         )
+
+        // Enqueue asynchronous GPU read into current PBO (zero pipeline stall)
+        val curIdx = probePboIdx
+        val prevIdx = 1 - curIdx
+        val byteCount = PROBE_W * PROBE_H * 4
         GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, probeFbo)
-        probeBuf.clear()
-        GLES30.glReadPixels(0, 0, PROBE_W, PROBE_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, probeBuf)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, probePbo[curIdx])
+        GLES30.glReadPixels(0, 0, PROBE_W, PROBE_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+
+        if (probePboPrimed) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, probePbo[prevIdx])
+            val mapped = GLES30.glMapBufferRange(
+                GLES30.GL_PIXEL_PACK_BUFFER, 0, byteCount, GLES30.GL_MAP_READ_BIT
+            ) as? ByteBuffer
+            if (mapped != null) {
+                var lumaSum = 0f
+                var lumaMax = 0f
+                var motSum = 0f
+                var wSum = 0f
+                var wxSum = 0f
+                var wySum = 0f
+                val nPix = PROBE_W * PROBE_H
+                for (y in 0 until PROBE_H) {
+                    val ny = y.toFloat() / (PROBE_H - 1)
+                    for (x in 0 until PROBE_W) {
+                        val nx = (x.toFloat() / (PROBE_W - 1)) * 2f - 1f
+                        val pIdx = y * PROBE_W + x
+                        val bOff = pIdx * 4
+                        val r = (mapped.get(bOff).toInt() and 0xFF) / 255f
+                        val g = (mapped.get(bOff + 1).toInt() and 0xFF) / 255f
+                        val b = (mapped.get(bOff + 2).toInt() and 0xFF) / 255f
+                        val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                        lumaSum += luma
+                        if (luma > lumaMax) lumaMax = luma
+
+                        val prevOff = pIdx * 3
+                        if (probeInitialized) {
+                            motSum += (abs(r - prevProbeRgb[prevOff]) + abs(g - prevProbeRgb[prevOff + 1]) + abs(b - prevProbeRgb[prevOff + 2])) / 3f
+                        }
+                        prevProbeRgb[prevOff] = r
+                        prevProbeRgb[prevOff + 1] = g
+                        prevProbeRgb[prevOff + 2] = b
+
+                        val w = luma * luma
+                        wSum += w
+                        wxSum += w * nx
+                        wySum += w * ny
+                    }
+                }
+                GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+
+                val meanL = lumaSum / nPix
+                visLumaMean = meanL
+                visLumaPeak = lumaMax
+                visMotion = if (probeInitialized) motSum / nPix else 0f
+                visFlash = if (probeInitialized) max(0f, meanL - prevVisLumaMean) else 0f
+                prevVisLumaMean = meanL
+                if (wSum > 1e-4f) {
+                    visCentroidX = (wxSum / wSum).coerceIn(-1f, 1f)
+                    visCentroidY = (wySum / wSum).coerceIn(0f, 1f)
+                } else {
+                    visCentroidX = 0f
+                    visCentroidY = 0.5f
+                }
+                probeInitialized = true
+            }
+        }
+
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
         GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, 0)
         GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-
-        var lumaSum = 0f
-        var lumaMax = 0f
-        var motSum = 0f
-        var wSum = 0f
-        var wxSum = 0f
-        var wySum = 0f
-        val nPix = PROBE_W * PROBE_H
-        for (y in 0 until PROBE_H) {
-            val ny = y.toFloat() / (PROBE_H - 1)
-            for (x in 0 until PROBE_W) {
-                val nx = (x.toFloat() / (PROBE_W - 1)) * 2f - 1f
-                val pIdx = y * PROBE_W + x
-                val bOff = pIdx * 4
-                val r = (probeBuf.get(bOff).toInt() and 0xFF) / 255f
-                val g = (probeBuf.get(bOff + 1).toInt() and 0xFF) / 255f
-                val b = (probeBuf.get(bOff + 2).toInt() and 0xFF) / 255f
-                val luma = 0.299f * r + 0.587f * g + 0.114f * b
-                lumaSum += luma
-                if (luma > lumaMax) lumaMax = luma
-
-                val prevOff = pIdx * 3
-                if (probeInitialized) {
-                    motSum += (abs(r - prevProbeRgb[prevOff]) + abs(g - prevProbeRgb[prevOff + 1]) + abs(b - prevProbeRgb[prevOff + 2])) / 3f
-                }
-                prevProbeRgb[prevOff] = r
-                prevProbeRgb[prevOff + 1] = g
-                prevProbeRgb[prevOff + 2] = b
-
-                val w = luma * luma
-                wSum += w
-                wxSum += w * nx
-                wySum += w * ny
-            }
-        }
-        val meanL = lumaSum / nPix
-        visLumaMean = meanL
-        visLumaPeak = lumaMax
-        visMotion = if (probeInitialized) motSum / nPix else 0f
-        visFlash = if (probeInitialized) max(0f, meanL - prevVisLumaMean) else 0f
-        prevVisLumaMean = meanL
-        if (wSum > 1e-4f) {
-            visCentroidX = (wxSum / wSum).coerceIn(-1f, 1f)
-            visCentroidY = (wySum / wSum).coerceIn(0f, 1f)
-        } else {
-            visCentroidX = 0f
-            visCentroidY = 0.5f
-        }
-        probeInitialized = true
+        probePboIdx = prevIdx
+        probePboPrimed = true
     }
 
     private fun recordTimelineSample(metrics: AudioAnalyzer.FrameMetrics) {
@@ -1558,6 +1610,9 @@ class VisualizerRenderer(
                 traceEndNs = frameNs + tracePendingSec * 1_000_000_000L
                 traceFrames = 0
                 traceFilePath = pend.absolutePath
+                hasPendingTraceRow = false
+                probePboPrimed = false
+                probeInitialized = false
                 isTracing = true
                 Log.i("VinylVizTrace", "START sec=$tracePendingSec preset=$activePreset profile=$traceProfileName path=$traceFilePath")
             } catch (e: Exception) {
@@ -1574,27 +1629,40 @@ class VisualizerRenderer(
         val srcClean = engine.activeSourceLabel.replace(',', ';')
         val profClean = traceProfileName.replace(',', ';')
         try {
-            w.write(
-                String.format(
-                    Locale.US,
-                    "%.2f,%.2f,%d,%s,%s,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
-                    wallMs, dtMs, activePreset, profClean, srcClean,
-                    engine.demoTrackPosSec, engine.externalPlayedSec, engine.audioBufferLatencyMs,
-                    engine.analyzer.rawRmsLevel,
-                    metrics.bass, metrics.mid, metrics.high,
-                    metrics.kick, metrics.snare, metrics.hihat, metrics.beat,
-                    metrics.melodyPitch, metrics.melodyStrength, metrics.melodyOnset, metrics.melodyPan,
-                    metrics.bpm, metrics.hype,
-                    visLumaMean, visLumaPeak, visMotion, visFlash, visCentroidX, visCentroidY
+            // sampleVisualProbe() maps PBO from frame N-1 on frame N, so pair frame N-1's metadata with it
+            if (hasPendingTraceRow && probeInitialized) {
+                w.write(
+                    String.format(
+                        Locale.US,
+                        "%.2f,%.2f,%d,%s,%s,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+                        pendWallMs, pendDtMs, pendPreset, profClean, pendSrc,
+                        pendDemoSec, pendExtSec, pendBufMs, pendRawRms,
+                        pendMetrics.bass, pendMetrics.mid, pendMetrics.high,
+                        pendMetrics.kick, pendMetrics.snare, pendMetrics.hihat, pendMetrics.beat,
+                        pendMetrics.melodyPitch, pendMetrics.melodyStrength, pendMetrics.melodyOnset, pendMetrics.melodyPan,
+                        pendMetrics.bpm, pendMetrics.hype,
+                        visLumaMean, visLumaPeak, visMotion, visFlash, visCentroidX, visCentroidY
+                    )
                 )
-            )
-            traceFrames++
+                traceFrames++
+            }
+            pendWallMs = wallMs
+            pendDtMs = dtMs
+            pendPreset = activePreset
+            pendSrc = srcClean
+            pendDemoSec = engine.demoTrackPosSec
+            pendExtSec = engine.externalPlayedSec
+            pendBufMs = engine.audioBufferLatencyMs
+            pendRawRms = engine.analyzer.rawRmsLevel
+            pendMetrics = metrics
+            hasPendingTraceRow = true
         } catch (e: Exception) {
             Log.e("VinylVizTrace", "Write error: ${e.message}")
         }
 
         if (frameNs >= traceEndNs) {
             isTracing = false
+            hasPendingTraceRow = false
             try {
                 w.flush()
                 w.close()
@@ -3113,13 +3181,13 @@ void main() {
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """,
-    // 26: Stem: Melody Constellation (Pitch/Pan Melody comet + note rings + Kick floor + Snare beams + Hi-Hat sky)
+    // 26: Stem: Melody Constellation (High-contrast Kick slam + Snare beams + Hi-Hat sky + Hero Melody orb)
     COMMON_HEADER + """
 uniform vec4 uMood;
 uniform vec4 uMelody;
 void main() {
     vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
-    vec3 prev = texture(uPrev, vPrevUv).rgb * 0.88;
+    vec3 prev = texture(uPrev, vPrevUv).rgb * 0.70;
 
     float kick = uOnsets.x;
     float snare = uOnsets.y;
@@ -3129,45 +3197,46 @@ void main() {
     float melOnset = uMelody.z;
     float melPan = uMelody.w;
 
-    // Actor 1 (Kick): Perspective floor grid & bottom sub-bass shockwave
-    float floorY = -0.32 - p.y;
-    float floorMask = step(-0.32, -p.y);
-    float depth = 0.18 / max(0.03, floorY + 0.04);
-    float gridZ = abs(fract(depth - uTime * 1.4 - kick * 0.35) - 0.5);
-    float gridX = abs(fract(p.x * depth * 0.9) - 0.5);
-    float floorLine = smoothstep(0.06, 0.0, min(gridZ, gridX)) * floorMask * exp(-floorY * 2.5);
-    float kickShock = smoothstep(0.025 + 0.02 * kick, 0.0, abs(p.y + 0.32)) * (0.20 + 1.20 * kick);
-    vec3 kickCol = palCol(0.08, 0.25, 1.0) * (floorLine * (0.25 + 1.15 * kick) + kickShock);
+    // Actor 1 (Kick): Calm horizon at rest -> unmistakable full-stage sub-bass slam & bottom wave on Kick
+    float horizon = smoothstep(0.010, 0.0, abs(p.y + 0.34)) * (0.025 + 1.45 * kick);
+    float floorMask = step(p.y, -0.34);
+    float floorPulse = floorMask * exp(-(-0.34 - p.y) * 5.0) * kick * kick * 1.10;
+    float edgeDist = max(abs(p.x) / (uRes.x / uRes.y), abs(p.y) * 2.0);
+    float bassRim = smoothstep(0.45, 0.98, edgeDist) * kick * kick * 0.52;
+    vec3 kickCol = palCol(0.06, 0.25, 1.0) * (horizon + floorPulse + bassRim);
 
-    // Actor 2 (Snare): Crisp twin angled neon trusses & center flash
-    float sDist = abs(abs(p.x) - (0.34 + 0.18 * snare));
-    float snareBeam = smoothstep(0.018 + 0.012 * snare, 0.0, sDist) * smoothstep(0.45, 0.05, abs(p.y)) * snare * 1.45;
-    float snareHoriz = smoothstep(0.014, 0.0, abs(p.y - 0.04)) * snare * exp(-abs(p.x) * 1.8) * 1.15;
-    vec3 snareCol = palCol(0.45, 0.58, 1.2) * (snareBeam + snareHoriz);
+    // Actor 2 (Snare): Zero noise off-beat -> razor-sharp twin trusses & center cyan-white flash on Snare
+    float sDist = abs(abs(p.x) - (0.42 + 0.16 * snare));
+    float snareBeam = smoothstep(0.022 + 0.014 * snare, 0.0, sDist) * smoothstep(0.48, 0.05, abs(p.y)) * snare * 1.70;
+    float snareHoriz = smoothstep(0.018, 0.0, abs(p.y)) * snare * exp(-abs(p.x) * 1.3) * 1.55;
+    vec3 snareCol = palCol(0.45, 0.60, 1.2) * (snareBeam + snareHoriz);
 
     // Actor 3 (Hi-Hat): Upper sky FP16-safe glints triggered strictly on hat onsets
-    vec2 cell = floor(p * 20.0 + vec2(uTime * 0.8, 0.0));
+    vec2 cell = floor(p * 18.0 + vec2(uTime * 0.4, 0.0));
     vec2 hh = fract(cell * vec2(0.1031, 0.1371));
     hh += dot(hh, hh.yx + 1.919);
-    float star = step(0.86 - 0.14 * hat, fract((hh.x + hh.y) * hh.x));
-    vec2 cf = fract(p * 20.0 + vec2(uTime * 0.8, 0.0)) - 0.5;
-    float skyMask = smoothstep(-0.20, 0.25, p.y);
-    float hatGlint = star * smoothstep(0.24, 0.02, length(cf)) * skyMask * hat * 1.65;
+    float star = step(0.84 - 0.14 * hat, fract((hh.x + hh.y) * hh.x));
+    vec2 cf = fract(p * 18.0 + vec2(uTime * 0.4, 0.0)) - 0.5;
+    float skyMask = smoothstep(-0.05, 0.25, p.y);
+    float hatGlint = star * smoothstep(0.24, 0.02, length(cf)) * skyMask * hat * hat * 1.60;
     vec3 hatCol = palCol(0.72, 0.78, 1.2) * hatGlint;
 
-    // Actor 4 (Main Melody): Glowing comet steered by Pitch (Y) and Stereo Pan (X) + note-attack halo
-    vec2 mPos = vec2(melPan * 0.52, mix(-0.18, 0.36, melPitch));
+    // Actor 4 (Main Melody): Single brightest hero orb & pitch beam steered by Pitch (Y) and Pan (X)
+    vec2 mPos = vec2(melPan * 0.62, mix(-0.34, 0.36, melPitch));
     float mDist = length(p - mPos);
-    float cometCore = exp(-mDist * 22.0) * (0.12 + 1.35 * melStr + 0.85 * melOnset);
-    float ringR = 0.035 + 0.16 * (1.0 - melOnset);
-    float noteRing = smoothstep(0.014, 0.0, abs(mDist - ringR)) * melOnset * 1.55;
-    vec3 melCol = palCol(fract(0.82 + melPitch * 0.20), clamp(0.65 + 0.35 * melPitch, 0.0, 1.0), 1.3) * (cometCore + noteRing);
+    float cometHalo = exp(-mDist * 8.5) * (0.04 + 1.25 * melStr + 0.90 * melOnset);
+    float cometCore = exp(-mDist * 26.0) * (0.08 + 1.50 * melStr + 0.85 * melOnset);
+    float pitchRibbon = exp(-abs(p.y - mPos.y) * 28.0) * exp(-abs(p.x - mPos.x) * 2.2) * melStr * 0.55;
+    float ringR = 0.045 + 0.18 * (1.0 - melOnset);
+    float noteRing = smoothstep(0.016, 0.0, abs(mDist - ringR)) * melOnset * 1.65;
+    vec3 melCol = palCol(fract(0.82 + melPitch * 0.20), clamp(0.65 + 0.35 * melPitch, 0.0, 1.0), 1.3)
+                * (cometHalo + cometCore + pitchRibbon + noteRing);
 
-    vec3 col = max(prev * 0.90, vec3(0.012, 0.012, 0.028)) + kickCol + snareCol + hatCol + melCol;
+    vec3 col = max(prev, vec3(0.006, 0.007, 0.014)) + kickCol + snareCol + hatCol + melCol;
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """,
-    // 27: Stem: 4-Instrument Stage (Kick Reactor + Snare Hex Prism + Melody Orbit Comet + Hi-Hat Crown)
+    // 27: Stem: 4-Instrument Stage (Kick Reactor + Snare Hex Prism + Melody Beacon + Hi-Hat Crown)
     COMMON_HEADER + """
 uniform vec4 uMood;
 uniform vec4 uMelody;
@@ -3175,7 +3244,7 @@ void main() {
     vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
     float r = length(p);
     float ang = atan(p.y, p.x);
-    vec3 prev = texture(uPrev, vPrevUv).rgb * 0.84;
+    vec3 prev = texture(uPrev, vPrevUv).rgb * 0.70;
 
     float kick = uOnsets.x;
     float snare = uOnsets.y;
@@ -3185,32 +3254,32 @@ void main() {
     float melOnset = uMelody.z;
     float melPan = uMelody.w;
 
-    // 1. Sub-Bass Kick Reactor Core + outward pulse ring
-    float core = exp(-r * (14.0 - 6.5 * kick)) * (0.22 + 1.25 * kick);
-    float kickRing = smoothstep(0.016 + 0.014 * kick, 0.0, abs(r - (0.09 + 0.18 * (1.0 - kick)))) * kick * 1.35;
+    // 1. Sub-Bass Kick Reactor Core + outward shockwave ring (dim at rest, explosive on kick)
+    float core = exp(-r * (14.0 - 8.5 * kick)) * (0.03 + 1.65 * kick * kick);
+    float kickRing = smoothstep(0.020 + 0.018 * kick, 0.0, abs(r - (0.10 + 0.24 * (1.0 - kick)))) * kick * 1.55;
     vec3 kickCol = palCol(0.06, 0.18, 1.2) * (core + kickRing);
 
-    // 2. Snare Hexagonal Crystal Prism Cage
-    float sAng = ang + uTime * 0.75;
-    float hexR = 0.24 + 0.11 * snare + 0.025 * cos(sAng * 6.0);
-    float snareCage = smoothstep(0.015 + 0.014 * snare, 0.0, abs(r - hexR)) * (0.12 + 1.35 * snare);
+    // 2. Snare Hexagonal Crystal Prism Cage (strictly gated by snare hits)
+    float sAng = ang + uTime * 0.45;
+    float hexR = 0.24 + 0.14 * snare + 0.025 * cos(sAng * 6.0);
+    float snareCage = smoothstep(0.018 + 0.016 * snare, 0.0, abs(r - hexR)) * snare * 1.65;
     vec3 snareCol = palCol(0.48, 0.56, 1.2) * snareCage;
 
-    // 3. Hi-Hat Radial Perimeter Crown (24 crisp ticks)
-    float crownTick = smoothstep(0.55, 0.92, cos(ang * 24.0 + uTime * 0.5));
+    // 3. Hi-Hat Radial Perimeter Crown (24 crisp ticks, strictly gated)
+    float crownTick = smoothstep(0.58, 0.92, cos(ang * 24.0 + uTime * 0.35));
     float crownBand = smoothstep(0.030, 0.005, abs(r - 0.435));
-    vec3 hatCol = palCol(0.70, 0.74, 1.2) * crownTick * crownBand * (0.08 + 1.50 * hat);
+    vec3 hatCol = palCol(0.70, 0.74, 1.2) * crownTick * crownBand * hat * hat * 1.55;
 
-    // 4. Main Melody Orbiting Comet (radius = pitch height, angle = stereo pan)
-    float orbitR = 0.16 + 0.21 * melPitch;
-    float orbitA = melPan * 1.45 + 1.5708 + 0.35 * sin(uTime * 0.55);
-    vec2 mPos = vec2(cos(orbitA), sin(orbitA)) * orbitR;
+    // 4. Main Melody Beacon (steered cleanly by Pitch Y and Stereo Pan X)
+    vec2 mPos = vec2(melPan * 0.58, mix(-0.34, 0.36, melPitch));
     float dMel = length(p - mPos);
-    float melGlow = exp(-dMel * 24.0) * (0.10 + 1.40 * melStr + 0.90 * melOnset);
-    float melBurst = smoothstep(0.013, 0.0, abs(dMel - (0.025 + 0.10 * (1.0 - melOnset)))) * melOnset * 1.45;
-    vec3 melCol = palCol(fract(0.88 + melPitch * 0.15), clamp(0.75 + 0.25 * melPitch, 0.0, 1.0), 1.35) * (melGlow + melBurst);
+    float melGlow = exp(-dMel * 9.0) * (0.04 + 1.25 * melStr + 0.90 * melOnset);
+    float melCore = exp(-dMel * 26.0) * (0.08 + 1.45 * melStr);
+    float melBurst = smoothstep(0.015, 0.0, abs(dMel - (0.035 + 0.14 * (1.0 - melOnset)))) * melOnset * 1.55;
+    vec3 melCol = palCol(fract(0.88 + melPitch * 0.15), clamp(0.75 + 0.25 * melPitch, 0.0, 1.0), 1.35)
+                * (melGlow + melCore + melBurst);
 
-    vec3 col = max(prev * 0.90, vec3(0.012, 0.013, 0.025)) + kickCol + snareCol + hatCol + melCol;
+    vec3 col = max(prev, vec3(0.006, 0.007, 0.014)) + kickCol + snareCol + hatCol + melCol;
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """

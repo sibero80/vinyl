@@ -18,6 +18,7 @@ import csv
 import math
 import os
 import random
+import shlex
 import socket
 import struct
 import subprocess
@@ -328,12 +329,18 @@ def udp_stream_loop(tv_ip: str, port: int, pcm: np.ndarray, stop_ev: threading.E
         sock.close()
 
 
-def adb_cmd(device: Optional[str], *args: str, text: bool = True) -> subprocess.CompletedProcess:
+def adb_cmd(device: Optional[str], *args: str, text: bool = True, check: bool = True) -> subprocess.CompletedProcess:
     cmd = ["adb"]
     if device:
         cmd.extend(["-s", device])
     cmd.extend(args)
-    return subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text)
+    return subprocess.run(cmd, check=check, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text)
+
+
+def adb_am_start(device: Optional[str], *extra_args: str) -> subprocess.CompletedProcess:
+    # Quote arguments into a single adb shell string so spaces inside values (e.g. "Balanced Vinyl") stay intact
+    parts = ["am", "start", "-n", "com.vinylviz/.MainActivity"] + list(extra_args)
+    return adb_cmd(device, "shell", " ".join(shlex.quote(p) for p in parts))
 
 
 def detect_peaks(t_vals: np.ndarray, sig: np.ndarray, thresh: float, min_sep: float) -> List[float]:
@@ -483,8 +490,8 @@ def grade_trace(csv_path: str, manifest: dict) -> dict:
             r_val = pearson_r(g_slice, v_slice)
         if r_val > best_lag_r:
             best_lag_r = r_val
-            # Positive lag_steps means visuals change AFTER analyzer receives PCM; subtract audioBufMs to get lag vs speaker sound
-            best_lag_ms = lag_steps * float(np.median(dt_ms)) - buf_ms_med
+            # Positive lag_steps means visuals change AFTER analyzer playback-head timestamp
+            best_lag_ms = lag_steps * float(np.median(dt_ms))
 
     # Melody pitch & pan correlation on active melody segments
     t_midis, t_pans, p_mels, s_mels, pan_mels, cy_vis, cx_vis = [], [], [], [], [], [], []
@@ -514,9 +521,9 @@ def grade_trace(csv_path: str, manifest: dict) -> dict:
         "frames": len(valid),
         "fps": fps,
         "buf_ms": buf_ms_med,
-        "kick_p": k_prf[0], "kick_r": k_prf[1], "kick_f1": k_prf[2],
-        "snare_p": s_prf[0], "snare_r": s_prf[1], "snare_f1": s_prf[2],
-        "mel_p": m_prf[0], "mel_r": m_prf[1], "mel_f1": m_prf[2],
+        "kick_prec": k_prf[0], "kick_rec": k_prf[1], "kick_f1": k_prf[2],
+        "snare_prec": s_prf[0], "snare_rec": s_prf[1], "snare_f1": s_prf[2],
+        "mel_prec": m_prf[0], "mel_rec": m_prf[1], "mel_f1": m_prf[2],
         "vis_mot_contrast": mot_contrast,
         "vis_flash_contrast": flash_contrast,
         "vis_luma_mean": float(np.mean(vis_luma)),
@@ -580,14 +587,16 @@ def run_capture(device: Optional[str], tv_ip: Optional[str], genre: str, preset:
 
     if genre == "funk_demo":
         # Ensure DEMO mode and wait until DEMO TRACK is decoded & active
-        adb_cmd(device, "shell", "am", "start", "-n", "com.vinylviz/.MainActivity",
-                "--ei", "preset", str(preset),
-                "--es", "dsp_profile", profile,
-                "--es", "input_mode", "demo",
-                "--ei", "overlay", str(overlay))
+        adb_am_start(
+            device,
+            "--ei", "preset", str(preset),
+            "--es", "dsp_profile", profile,
+            "--es", "input_mode", "demo",
+            "--ei", "overlay", str(overlay),
+        )
         deadline = time.time() + 18.0
         while time.time() < deadline:
-            dp = adb_cmd(device, "shell", "dumpsys activity top | grep VinylVizStats").stdout
+            dp = adb_cmd(device, "shell", "dumpsys activity top | grep VinylVizStats", check=False).stdout
             if "DEMO TRACK" in dp:
                 break
             time.sleep(1.0)
@@ -595,33 +604,36 @@ def run_capture(device: Optional[str], tv_ip: Optional[str], genre: str, preset:
     else:
         if not tv_ip:
             raise RuntimeError(f"--tv-ip is required for UDP genre '{genre}'")
-        adb_cmd(device, "shell", "am", "start", "-n", "com.vinylviz/.MainActivity",
-                "--ei", "preset", str(preset),
-                "--es", "dsp_profile", profile,
-                "--es", "input_mode", "udp",
-                "--ei", "overlay", str(overlay))
+        adb_am_start(
+            device,
+            "--ei", "preset", str(preset),
+            "--es", "dsp_profile", profile,
+            "--es", "input_mode", "udp",
+            "--ei", "overlay", str(overlay),
+        )
         time.sleep(0.9)
         tx_thread = threading.Thread(
             target=udp_stream_loop, args=(tv_ip, 5000, manifest["pcm"], stop_ev), daemon=True
         )
         tx_thread.start()
-        time.sleep(1.2)  # allow UDP prebuffer (18000 frames ~375ms) to prime and start emitting extPosSec
+        time.sleep(1.5)  # allow UDP prebuffer (18000 frames ~375ms) to prime and start emitting extPosSec
 
     try:
-        adb_cmd(device, "logcat", "-c")
-        adb_cmd(device, "shell", "am", "start", "-n", "com.vinylviz/.MainActivity",
-                "--ei", "trace_sec", str(duration_sec))
-        # Poll logcat for VinylVizTrace: DONE
-        deadline = time.time() + duration_sec + 10.0
+        adb_am_start(device, "--ei", "trace_sec", str(duration_sec))
+        time.sleep(0.8)
+        deadline = time.time() + duration_sec + 12.0
         done = False
+        saw_active = False
         while time.time() < deadline:
-            lc = adb_cmd(device, "logcat", "-d", "-s", "VinylVizTrace:V").stdout
-            if "DONE " in lc:
+            dp = adb_cmd(device, "shell", "dumpsys activity top | grep VinylVizStats", check=False).stdout
+            if "tracing=true" in dp:
+                saw_active = True
+            elif "tracing=false" in dp and (saw_active or time.time() > deadline - 10.0):
                 done = True
                 break
-            time.sleep(0.6)
+            time.sleep(0.5)
         if not done:
-            raise RuntimeError("Timed out waiting for VinylVizTrace DONE in logcat")
+            raise RuntimeError("Timed out waiting for tracing=false in dumpsys")
     finally:
         if tx_thread is not None:
             stop_ev.set()
@@ -666,14 +678,14 @@ def main():
     results = []
     try:
         for g in args.genres:
-            p = 27 if (g == "rock_dense" and args.preset == 26) else args.preset
+            p = args.preset
             print(f"[Running] genre={g} preset={p} profile={args.profile} dur={args.duration}s...")
             res = run_capture(args.device, args.tv_ip, g, p, args.profile, args.duration, args.overlay, args.out_dir)
             results.append(res)
     finally:
         # Restore normal AUTO input mode
         try:
-            adb_cmd(args.device, "shell", "am", "start", "-n", "com.vinylviz/.MainActivity", "--es", "input_mode", "auto")
+            adb_am_start(args.device, "--es", "input_mode", "auto")
         except Exception:
             pass
 
