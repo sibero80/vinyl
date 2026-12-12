@@ -49,6 +49,34 @@ class AutoAgent(dbus.service.Object):
         pass
 
 
+def has_connected_device():
+    res = subprocess.run(
+        ["bluetoothctl", "devices", "Connected"],
+        capture_output=True, text=True, check=False
+    )
+    return bool(res.stdout.strip())
+
+
+def set_advertising_for_connection_state():
+    subprocess.run(["bluetoothctl", "power", "on"], check=False)
+    if has_connected_device():
+        subprocess.run(["bluetoothctl", "discoverable", "off"], check=False)
+    else:
+        # Keep adapter discoverable & pairable whenever idle so transmitters can reconnect
+        subprocess.run(["bluetoothctl", "pairable", "on"], check=False)
+        subprocess.run(["bluetoothctl", "discoverable", "on"], check=False)
+
+
+def on_device_properties_changed(interface, changed, invalidated):
+    if interface != "org.bluez.Device1":
+        return
+    if "Connected" in changed:
+        if bool(changed["Connected"]):
+            subprocess.run(["bluetoothctl", "discoverable", "off"], check=False)
+        else:
+            set_advertising_for_connection_state()
+
+
 def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
@@ -64,20 +92,14 @@ def main():
         except Exception:
             time.sleep(1)
 
-    # Ensure adapter is powered; only advertise/pair if no devices are paired yet
-    subprocess.run(["bluetoothctl", "power", "on"], check=False)
-    paired = subprocess.run(
-        ["bluetoothctl", "devices", "Paired"],
-        capture_output=True, text=True, check=False
+    bus.add_signal_receiver(
+        on_device_properties_changed,
+        dbus_interface="org.freedesktop.DBus.Properties",
+        signal_name="PropertiesChanged",
+        arg0="org.bluez.Device1",
     )
-    has_paired = bool(paired.stdout.strip())
-    if has_paired:
-        subprocess.run(["bluetoothctl", "discoverable", "off"], check=False)
-        subprocess.run(["bluetoothctl", "pairable", "off"], check=False)
-    else:
-        subprocess.run(["bluetoothctl", "pairable", "on"], check=False)
-        subprocess.run(["bluetoothctl", "discoverable", "on"], check=False)
 
+    set_advertising_for_connection_state()
     GLib.MainLoop().run()
 
 

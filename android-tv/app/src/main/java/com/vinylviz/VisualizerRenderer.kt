@@ -54,6 +54,8 @@ class VisualizerRenderer(
             "MilkDrop: Hyperspace Tunnel",
             "Vinyl Groove Radial",
             "GLES 3.2: Compute Galaxy",
+            "Locomotion: White Dot Tunnel",
+            "Locomotion: Amber Radial Blocks",
             "MilkDrop Native (projectM)",
         )
     }
@@ -79,7 +81,7 @@ class VisualizerRenderer(
     @Volatile var presetIndex = 0
     @Volatile var paletteIndex = 0
     @Volatile var autoCycle = false
-    @Volatile var renderQuality = 2 // 0=540p, 1=720p HWC, 2=900p Crisp, 3=1080p Native
+    @Volatile var renderQuality = 1 // 0=540p, 1=720p HWC, 2=900p Crisp, 3=1080p Native
         private set
     @Volatile var activeFboWidth = 1600
         private set
@@ -163,7 +165,6 @@ class VisualizerRenderer(
     private val palByteBuf = ByteBuffer.allocateDirect(256 * 3)
     private var lastLutPreset = -1
     private var lastLutPalIdx = -1
-    private var lastAlbumVer = -1
 
     private val fboIds = IntArray(2)
     private val fboTex = IntArray(2)
@@ -175,7 +176,7 @@ class VisualizerRenderer(
     private val invalidateDefaultColor = intArrayOf(GLES30.GL_COLOR)
 
     private val presetLocs = ArrayList<PresetLocs>()
-    private val presetUsesFbFetch = BooleanArray(15)
+    private val presetUsesFbFetch = BooleanArray(PRESET_SHADERS.size)
     private var blitProg = 0
     private var blitAPos = 0
     private var blitUTex = 0
@@ -599,7 +600,7 @@ class VisualizerRenderer(
 
         val nowMs = System.currentTimeMillis()
         if (!isBenchmarking && autoCycle && nowMs - lastCycleMs > 20000L) {
-            if (presetIndex.mod(PRESET_NAMES.size) == 15 && projectM != null && projectM.presetCount > 1) {
+            if (presetIndex.mod(PRESET_NAMES.size) == PRESET_NAMES.lastIndex && projectM != null && projectM.presetCount > 1) {
                 projectM.stepPreset(1)
             } else {
                 presetIndex = (presetIndex + 1) % PRESET_NAMES.size
@@ -638,7 +639,7 @@ class VisualizerRenderer(
         val dst = ping
         val src = 1 - ping
 
-        if (activePreset == 15 && projectM != null && ProjectMBridge.nativeLoaded) {
+        if (activePreset == PRESET_NAMES.lastIndex && projectM != null && ProjectMBridge.nativeLoaded) {
             if (screenW <= PM_FBO_W) {
                 // Direct-to-FBO-0 at 540p
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -707,6 +708,7 @@ class VisualizerRenderer(
             5, 13 -> 5
             7 -> 7
             8 -> 8
+            15, 16 -> 15
             else -> 9
         }
         val warpZoom = when (shaderIdx) {
@@ -718,11 +720,14 @@ class VisualizerRenderer(
             11 -> 0.008f
             9 -> 0.972f - 0.015f * metrics.beat
             14 -> 0.985f - 0.01f * metrics.beat
+            16 -> 1.25f + 0.55f * sin(tSec * 0.45f) - 0.35f * metrics.bass
             else -> 1f
         }
         val warpParam = when (shaderIdx) {
             9 -> 0.012f * sin(tSec * 0.5f)
             14 -> 0.015f * (0.5f + metrics.bass)
+            15 -> 0.25f * sin(tSec * 0.42f) + 0.12f * (metrics.mid - metrics.bass)
+            16 -> 0.35f * sin(tSec * 0.35f) + 0.20f * (metrics.high - metrics.bass)
             else -> 0f
         }
         GLES30.glUniform1i(locs.uWarpMode, warpMode)
@@ -907,14 +912,12 @@ class VisualizerRenderer(
     }
 
     private fun updatePaletteLutIfNeeded(preset: Int, palIdx: Int, pal: ColorPalette.PaletteDef) {
-        val ver = ColorPalette.albumPaletteVersion
-        if (preset == lastLutPreset && palIdx == lastLutPalIdx && ver == lastAlbumVer) return
+        if (preset == lastLutPreset && palIdx == lastLutPalIdx) return
         lastLutPreset = preset
         lastLutPalIdx = palIdx
-        lastAlbumVer = ver
 
         val wrapRepeat = !pal.useOverride && when (preset) {
-            2, 3, 4, 5, 11 -> false
+            2, 3, 4, 5, 11, 15, 16 -> false
             else -> true
         }
 
@@ -971,6 +974,32 @@ class VisualizerRenderer(
                         r = 0.05f + (0.75f - 0.05f) * t
                         g = 0.95f + (1.00f - 0.95f) * t
                         b = 0.35f + (0.45f - 0.35f) * t
+                    }
+                    15 -> { // Locomotion White Dot Tunnel: crimson -> vermilion -> coral
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.76f + (0.90f - 0.76f) * u
+                            g = 0.08f + (0.14f - 0.08f) * u
+                            b = 0.07f + (0.11f - 0.07f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.90f + (1.00f - 0.90f) * u
+                            g = 0.14f + (0.30f - 0.14f) * u
+                            b = 0.11f + (0.20f - 0.11f) * u
+                        }
+                    }
+                    16 -> { // Locomotion Amber Radial Blocks: deep ochre -> Y2K amber -> warm gold
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.36f + (0.95f - 0.36f) * u
+                            g = 0.19f + (0.56f - 0.19f) * u
+                            b = 0.05f + (0.20f - 0.05f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.95f + (1.00f - 0.95f) * u
+                            g = 0.56f + (0.80f - 0.56f) * u
+                            b = 0.20f + (0.44f - 0.20f) * u
+                        }
                     }
                     else -> { // HSV rainbow for GL_REPEAT LUT lookups
                         hsvArr[0] = t * 360f
@@ -1364,6 +1393,17 @@ void main() {
     } else if (uWarpMode == 9) {
         float c = cos(uWarpParam), s = sin(uWarpParam);
         vPrevUv = vec2(c * p.x - s * p.y, s * p.x + c * p.y) * uWarpZoom + 0.5;
+    } else if (uWarpMode == 15) {
+        highp vec2 suv = p * vec2(uRes.x / uRes.y, 1.0);
+        float cr = cos(uWarpParam), sr = sin(uWarpParam);
+        suv = vec2(cr * suv.x - sr * suv.y, sr * suv.x + cr * suv.y);
+        highp vec2 vanish = vec2(sin(uTime * 0.62) * 0.24, cos(uTime * 0.49) * 0.17);
+        highp vec2 midSway = vec2(cos(uTime * 0.38) * 0.09, sin(uTime * 0.31) * 0.07);
+        highp vec2 delta = suv - vanish;
+        highp float w = 2.4 * dot(delta, delta);
+        highp float edgeBlend = w / (1.0 + w);
+        highp float bell = edgeBlend * (1.0 - edgeBlend) * 4.0;
+        vPrevUv = delta + vanish * edgeBlend + midSway * bell;
     } else {
         vPrevUv = uv;
     }
@@ -1692,6 +1732,82 @@ void main() {
     float core = exp(-r * 7.5) * (0.28 + 0.45 * uBeat);
     vec3 nebula = palCol(uTime * 0.05 + r, r * 2.0, core * mix(1.0, 1.4, uPalMix));
     fragColor = vec4(clamp(prevCol + nebula * 0.35, 0.0, 1.0), 1.0);
+}
+""",
+    // 15: Locomotion White Dot Tunnel (2001 promo aesthetic: VS_WARP curved white tube + 3 vermilion dot streams)
+    COMMON_HEADER + """
+void main() {
+    highp vec2 p = vPrevUv;
+    float r = max(length(p), 0.04);
+    float d = 1.0 / r;
+    highp float z = d * 0.85 + uTime * 2.45;
+    float ang = atan(p.y, p.x);
+    float uAng = fract(ang / 6.2831853 + 0.5);
+    float twist = uAng * 3.0 + 0.14 * sin(z * 0.12 - uTime * 0.35);
+
+    float rowSpec = fft(0.15 + 0.28 * mod(floor(twist), 3.0));
+    float du = (fract(twist) - 0.5) * 2.22;
+    float dz = (fract(z * 1.05) - 0.5) * 0.95;
+    float stretch = 1.0 + uBeat * 1.10 + uBass * 0.40;
+    float dotR = length(vec2(du * (1.0 + 0.22 * uBeat), dz / stretch));
+    float dotSize = 0.145 + 0.055 * rowSpec + 0.035 * uBeat;
+    float aa = 0.024 + d * 0.004;
+    float dotMask = 1.0 - smoothstep(dotSize - aa, dotSize + aa, dotR);
+
+    float shade = 0.90 + 0.07 * clamp(p.y * d, -1.0, 1.0);
+    vec3 whiteWall = vec3(0.94, 0.96, 0.91) * shade;
+    vec3 wallCol = mix(whiteWall, mix(vec3(0.96, 0.97, 0.94), palCol(0.08, 0.08, 0.45), 0.14), uPalMix);
+    vec3 dotCol = palCol(0.45 + 0.35 * uBeat, 0.55 + 0.35 * rowSpec, 1.0 + 0.25 * uBeat);
+
+    float fog = clamp((d - 6.0) / 11.0, 0.0, 1.0);
+    vec3 hazeCol = mix(vec3(0.95, 0.97, 0.93), wallCol, 0.5);
+    vec3 col = mix(wallCol, dotCol, dotMask * (1.0 - fog * 0.80));
+    col = mix(col, hazeCol, fog);
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 16: Locomotion Amber Radial Blocks (2001 promo aesthetic: VS_WARP curved black tube + FP16-safe zero-trig hash)
+    COMMON_HEADER + """
+uniform float uWarpZoom;
+void main() {
+    highp vec2 p = vPrevUv;
+    float r = max(length(p), 0.04);
+    float d = 1.0 / r;
+    highp float z = d * 0.90 + uTime * 2.15;
+    float ang = atan(p.y, p.x);
+    float uAng = fract(ang / 6.2831853 + 0.5);
+    float colPos = uAng * 32.0;
+    float segU = floor(colPos);
+    float fx = fract(colPos);
+
+    highp float zCoord = z * uWarpZoom;
+    float segZ = mod(floor(zCoord), 64.0);
+    float fz = fract(zCoord);
+
+    // FP16-safe zero-trig hash (all intermediates bounded well below FP16 precision loss)
+    vec2 h2 = fract(vec2(segU * 0.1031, segZ * 0.1371));
+    h2 += dot(h2, h2.yx + 1.919);
+    float h = fract((h2.x + h2.y) * h2.x);
+
+    float band = fft(abs(uAng - 0.5) * 2.0);
+    float activeBlock = step(0.18 - 0.14 * band - 0.08 * uBeat, h);
+
+    float aa = 0.025 + d * 0.005;
+    float gapU = 0.12;
+    float gapZ = 0.10 + 0.06 * fract(h * 7.13);
+    float boxU = smoothstep(gapU - aa, gapU + aa, fx) * smoothstep(gapU - aa, gapU + aa, 1.0 - fx);
+    float boxZ = smoothstep(gapZ - aa, gapZ + aa, fz) * smoothstep(gapZ - aa, gapZ + aa, 1.0 - fz);
+    float mask = activeBlock * boxU * boxZ;
+
+    float shade = 0.78 + 0.28 * band + 0.22 * uBeat;
+    vec3 blockCol = palCol(0.35 + 0.50 * h + 0.20 * band, 0.45 + 0.50 * h, shade);
+    vec3 blackBg = vec3(0.02, 0.015, 0.01);
+    vec3 fogCore = palCol(0.22, 0.22, 0.62 + 0.28 * uBeat);
+
+    float fog = clamp((d - 5.5) / 10.5, 0.0, 1.0);
+    vec3 col = mix(blackBg, blockCol, mask * (1.0 - fog * 0.68));
+    col = mix(col, fogCore, fog);
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """
 )

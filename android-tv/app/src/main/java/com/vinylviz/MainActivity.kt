@@ -17,7 +17,6 @@ import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
@@ -31,19 +30,10 @@ class MainActivity : Activity() {
     private lateinit var engine: AudioEngine
     private lateinit var ledMapper: LedColorMapper
     private lateinit var renderer: VisualizerRenderer
-    private lateinit var recognizer: SongRecognizer
     private lateinit var projectM: ProjectMBridge
 
     private lateinit var hudView: TextView
-    private lateinit var nowPlayingBox: LinearLayout
-    private lateinit var coverView: ImageView
-    private lateinit var npTitleView: TextView
-    private lateinit var npSubView: TextView
-
-    private lateinit var lyricsBox: LinearLayout
-    private lateinit var lyrPrevView: TextView
-    private lateinit var lyrCurrView: TextView
-    private lateinit var lyrNextView: TextView
+    private lateinit var bridgeHintBox: TextView
 
     private lateinit var drawerBox: LinearLayout
     private lateinit var drawerRows: ArrayList<TextView>
@@ -57,17 +47,15 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("vinylviz_prefs", MODE_PRIVATE) }
 
     // App settings & states
-    private var autoAdaptToSong = true
-    private var lyricsEnabled = true
     private var drawerVisible = false
     private var drawerSelected = 0
     private var wizardVisible = false
-    private var wizardScanning = false
     private var wizardSelected = 0
     private var benchOverlayVisible = false
+    private var bridgeHintDismissed = false
     private val btDevices = ArrayList<BtDeviceItem>()
 
-    // Pi USB control telemetry
+    // Pi USB control telemetry & LED configuration
     @Volatile private var piWifiMode = "auto"
     @Volatile private var piWifiUp = false
     @Volatile private var piIp = ""
@@ -76,28 +64,19 @@ class MainActivity : Activity() {
     @Volatile private var piPairedCount = -1
     @Volatile private var piRssi = 0
     @Volatile private var piLq = 0
+    @Volatile private var piLedCount = 60
+    @Volatile private var piLedBrightness = 180
+    @Volatile private var piLedMode = 0
     @Volatile private var piSummary = "waiting for USB status"
-
-    // Track & Lyrics state
-    @Volatile private var currentTrack: SongRecognizer.RecognizedTrack? = null
-    @Volatile private var idStatus = "Listening..."
 
     private val hideHudRunnable = Runnable {
         hudView.visibility = View.GONE
-        if (currentTrack == null) {
-            nowPlayingBox.visibility = View.GONE
-        }
-    }
-    private val hideNowPlayingRunnable = Runnable {
-        if (!drawerVisible && !wizardVisible) {
-            nowPlayingBox.visibility = View.GONE
-        }
     }
     private val uiTickRunnable = object : Runnable {
         override fun run() {
             if (hudView.visibility == View.VISIBLE) updateHudText()
             if (drawerVisible) refreshDrawer()
-            updateLyricsOverlay()
+            updateBridgeHintVisibility()
             handler.postDelayed(this, 120)
         }
     }
@@ -110,11 +89,9 @@ class MainActivity : Activity() {
             try { window.setSustainedPerformanceMode(true) } catch (_: Exception) {}
         }
 
-        autoAdaptToSong = prefs.getBoolean("auto_adapt", true)
-        lyricsEnabled = prefs.getBoolean("lyrics_enabled", true)
-
         val analyzer = AudioAnalyzer()
         engine = AudioEngine(applicationContext, analyzer)
+        engine.avSyncMs = prefs.getInt("av_sync_ms", 0).coerceIn(-200, 200)
         projectM = ProjectMBridge(applicationContext)
         ledMapper = LedColorMapper(60)
         renderer = VisualizerRenderer(engine, ledMapper, projectM, applicationContext.cacheDir)
@@ -126,18 +103,7 @@ class MainActivity : Activity() {
         renderer.presetIndex = prefs.getInt("preset_idx", 0)
         renderer.paletteIndex = prefs.getInt("palette_idx", 0)
         renderer.autoCycle = prefs.getBoolean("auto_cycle", false)
-        renderer.setRenderQuality(prefs.getInt("render_quality", 2))
-
-        recognizer = SongRecognizer(
-            engine = engine,
-            onRecognized = { track ->
-                runOnUiThread { onTrackRecognized(track) }
-            },
-            onStatus = { status ->
-                idStatus = status
-                runOnUiThread { updateNowPlayingCard() }
-            },
-        )
+        renderer.setRenderQuality(prefs.getInt("render_quality", 1))
 
         engine.onControlResponse = { json ->
             handler.post { handlePiJson(json) }
@@ -146,7 +112,6 @@ class MainActivity : Activity() {
         buildUi()
         applyRenderQuality(renderer.renderQuality)
         engine.start()
-        recognizer.start()
         showHud()
         handler.post(uiTickRunnable)
         handleLaunchIntent(intent)
@@ -179,9 +144,6 @@ class MainActivity : Activity() {
         if (intent.getBooleanExtra("benchmark", false)) {
             handler.postDelayed({ triggerBenchmark() }, 1200)
         }
-        if (intent.getBooleanExtra("identify", false)) {
-            handler.postDelayed({ recognizer.identifyNow() }, 500)
-        }
     }
 
     private fun applyRenderQuality(q: Int) {
@@ -199,6 +161,7 @@ class MainActivity : Activity() {
             }
         }
     }
+
     private fun cardBg(alphaHex: Int = 0xCC): GradientDrawable {
         return GradientDrawable().apply {
             setColor((alphaHex shl 24) or 0x0D111C)
@@ -245,106 +208,53 @@ class MainActivity : Activity() {
             ).apply { setMargins(28, 24, 28, 24) }
         )
 
-        // Top-right Now Playing + Album Art Card
-        nowPlayingBox = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(18, 14, 20, 14)
-            background = cardBg(0xC8)
-        }
-        coverView = ImageView(this).apply {
-            visibility = View.GONE
-            scaleType = ImageView.ScaleType.CENTER_CROP
-        }
-        nowPlayingBox.addView(coverView, LinearLayout.LayoutParams(84, 84).apply { rightMargin = 16 })
-        val npTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        npTitleView = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
-            text = "VinylViz v3.0"
-        }
-        npSubView = TextView(this).apply {
-            setTextColor(0xFFB8C4D8.toInt())
-            textSize = 13f
-            text = "OK: Menu  •  Audio ID: Listening..."
-        }
-        npTextCol.addView(npTitleView)
-        npTextCol.addView(npSubView)
-        nowPlayingBox.addView(npTextCol)
-        root.addView(
-            nowPlayingBox,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
-            ).apply { setMargins(28, 24, 28, 24) }
-        )
-
-        // Bottom-center Synced Lyrics Overlay
-        lyricsBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(36, 16, 36, 18)
+        // First-run / no-bridge dismissible hint (auto-hides on USB/UDP audio or benchmark)
+        bridgeHintBox = TextView(this).apply {
+            setTextColor(0xFFE6EEFF.toInt())
+            textSize = 13.5f
+            setPadding(24, 12, 24, 14)
             background = cardBg(0xB8)
+            gravity = Gravity.CENTER
+            text = "Demo Synth Active  •  Connect Pi Zero W (inner USB port) or stream via LAN UDP  •  OK: Menu  •  BACK: Hide"
             visibility = View.GONE
         }
-        lyrPrevView = TextView(this).apply {
-            setTextColor(0x99A8B4C8.toInt())
-            textSize = 14f
-            gravity = Gravity.CENTER
-        }
-        lyrCurrView = TextView(this).apply {
-            setTextColor(0xFFFFE57F.toInt())
-            textSize = 20f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-        }
-        lyrNextView = TextView(this).apply {
-            setTextColor(0xBBA8B4C8.toInt())
-            textSize = 15f
-            gravity = Gravity.CENTER
-        }
-        lyricsBox.addView(lyrPrevView)
-        lyricsBox.addView(lyrCurrView)
-        lyricsBox.addView(lyrNextView)
         root.addView(
-            lyricsBox,
+            bridgeHintBox,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            ).apply { setMargins(48, 20, 48, 34) }
+            ).apply { setMargins(36, 16, 36, 26) }
         )
 
-        // Left-side D-Pad Settings Drawer
+        // Left-side D-Pad Settings Drawer (13 rows)
         drawerBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 22, 24, 22)
+            setPadding(24, 20, 24, 20)
             background = cardBg(0xE8)
             visibility = View.GONE
         }
         val dTitle = TextView(this).apply {
             setTextColor(0xFF7BE0FF.toInt())
-            textSize = 18f
+            textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
             text = "VinylViz Settings  (◀/▶ Change  •  OK Select  •  BACK Close)"
-            setPadding(8, 0, 8, 12)
+            setPadding(8, 0, 8, 10)
         }
         drawerBox.addView(dTitle)
         drawerRows = ArrayList()
-        for (i in 0 until 12) {
+        for (i in 0 until 13) {
             val row = TextView(this).apply {
-                textSize = 14.5f
-                setPadding(16, 7, 16, 7)
+                textSize = 14f
+                setPadding(16, 6, 16, 6)
             }
             drawerRows.add(row)
             drawerBox.addView(row)
         }
         root.addView(
             drawerBox,
-            FrameLayout.LayoutParams(660, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START)
-                .apply { setMargins(36, 20, 20, 20) }
+            FrameLayout.LayoutParams(680, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START)
+                .apply { setMargins(36, 16, 20, 16) }
         )
 
         // Centered First-Time / Bluetooth Emitter Setup Wizard
@@ -371,7 +281,7 @@ class MainActivity : Activity() {
         wizardBox.addView(wizardListBox)
         root.addView(
             wizardBox,
-            FrameLayout.LayoutParams(720, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+            FrameLayout.LayoutParams(740, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
         )
 
         // Benchmark results popup
@@ -395,6 +305,19 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
+    private fun updateBridgeHintVisibility() {
+        val show = !bridgeHintDismissed &&
+            !engine.isUsbConnected &&
+            !engine.isExternalPlaying &&
+            !drawerVisible &&
+            !wizardVisible &&
+            !benchOverlayVisible
+        val target = if (show) View.VISIBLE else View.GONE
+        if (bridgeHintBox.visibility != target) {
+            bridgeHintBox.visibility = target
+        }
+    }
+
     private fun handlePiJson(raw: String) {
         try {
             val obj = JSONObject(raw)
@@ -410,16 +333,25 @@ class MainActivity : Activity() {
                     piLq = obj.optInt("bt_lq", 0)
                     val piLeds = obj.optInt("led_count", 0)
                     if (piLeds in 1..300) {
+                        piLedCount = piLeds
                         ledMapper.setLedCount(piLeds)
                     }
-                    piSummary = "wifi=$piWifiMode up=$piWifiUp ip=$piIp paired=$piPairedCount btConn=$piBtConnected($piBtName) rssi=$piRssi lq=$piLq"
+                    val piBright = obj.optInt("led_brightness", -1)
+                    if (piBright in 0..255) {
+                        piLedBrightness = piBright
+                    }
+                    val piMode = obj.optInt("led_mode", -1)
+                    if (piMode in 0..2) {
+                        piLedMode = piMode
+                    }
+                    piSummary = "wifi=$piWifiMode up=$piWifiUp ip=$piIp paired=$piPairedCount btConn=$piBtConnected($piBtName) rssi=$piRssi lq=$piLq leds=$piLedCount"
                     if (piPairedCount == 0 && !prefs.getBoolean("setup_skipped", false) && !wizardVisible) {
                         openWizard()
                     }
                     if (drawerVisible) refreshDrawer()
                 }
                 "scan" -> {
-                    wizardScanning = obj.optBoolean("scanning", false)
+                    val scanning = obj.optBoolean("scanning", false)
                     val arr = obj.optJSONArray("devices")
                     if (arr != null) {
                         btDevices.clear()
@@ -436,12 +368,12 @@ class MainActivity : Activity() {
                         }
                         if (wizardSelected >= btDevices.size + 2) wizardSelected = 0
                     }
-                    wizardStatus.text = if (wizardScanning) {
+                    wizardStatus.text = if (scanning) {
                         "Scanning Bluetooth emitters via Pi Zero W (6s)... Put your LP player in pairing mode."
                     } else if (btDevices.isEmpty()) {
                         "No Bluetooth emitters found yet. Select 'Rescan' below."
                     } else {
-                        "Select your LP turntable / Bluetooth emitter (▲/▼ + OK to Pair & Connect):"
+                        "▲/▼ Select  •  OK: Pair/Connect  •  ◀: Forget Paired"
                     }
                     refreshWizardList()
                 }
@@ -466,87 +398,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun onTrackRecognized(track: SongRecognizer.RecognizedTrack) {
-        currentTrack = track
-        if (autoAdaptToSong) {
-            renderer.presetIndex = track.suggestedPreset
-            renderer.paletteIndex = track.suggestedPalette
-            prefs.edit()
-                .putInt("preset_idx", renderer.presetIndex)
-                .putInt("palette_idx", renderer.paletteIndex)
-                .apply()
-        }
-        updateNowPlayingCard()
-        nowPlayingBox.visibility = View.VISIBLE
-        handler.removeCallbacks(hideNowPlayingRunnable)
-        handler.postDelayed(hideNowPlayingRunnable, 10000L)
-        showHud()
-    }
-
-    private fun updateNowPlayingCard() {
-        val tr = currentTrack
-        if (tr != null) {
-            if (tr.coverBitmap != null) {
-                coverView.setImageBitmap(tr.coverBitmap)
-                coverView.visibility = View.VISIBLE
-            } else {
-                coverView.visibility = View.GONE
-            }
-            npTitleView.text = "${tr.title}  —  ${tr.artist}"
-            val g = tr.genre ?: "Vinyl"
-            val lyrTag = when {
-                tr.lyrics?.synced?.isNotEmpty() == true -> "Synced Lyrics"
-                !tr.lyrics?.plain.isNullOrBlank() -> "Lyrics"
-                tr.lyrics?.instrumental == true -> "Instrumental"
-                else -> "No Lyrics"
-            }
-            val palName = ColorPalette.PALETTES[renderer.paletteIndex.mod(ColorPalette.PALETTES.size)].name
-            npSubView.text = "$g  •  $lyrTag  •  Palette: $palName"
-        } else {
-            coverView.visibility = View.GONE
-            npTitleView.text = "VinylViz v3.0"
-            npSubView.text = "OK: Menu  •  Audio ID: $idStatus"
-        }
-    }
-
-    private fun updateLyricsOverlay() {
-        val tr = currentTrack
-        val synced = tr?.lyrics?.synced
-        if (!lyricsEnabled || drawerVisible || wizardVisible || benchOverlayVisible || tr == null) {
-            lyricsBox.visibility = View.GONE
-            return
-        }
-        if (synced != null && synced.isNotEmpty()) {
-            val songSec = ((System.currentTimeMillis() - tr.trackStartWallMs) / 1000.0).coerceAtLeast(0.0)
-            var idx = -1
-            for (i in synced.indices) {
-                if (synced[i].timeSec <= songSec + 0.35) idx = i else break
-            }
-            if (idx < 0) idx = 0
-            lyrPrevView.text = if (idx > 0) synced[idx - 1].text else ""
-            lyrCurrView.text = synced[idx].text
-            lyrNextView.text = if (idx + 1 < synced.size) synced[idx + 1].text else ""
-            lyricsBox.visibility = View.VISIBLE
-        } else if (!tr.lyrics?.plain.isNullOrBlank()) {
-            val lines = tr.lyrics!!.plain!!.lines().filter { it.isNotBlank() }
-            if (lines.isNotEmpty()) {
-                val songSec = ((System.currentTimeMillis() - tr.trackStartWallMs) / 1000.0).coerceAtLeast(0.0)
-                val estIdx = ((songSec / 4.0).toInt()).coerceIn(0, lines.lastIndex)
-                lyrPrevView.text = if (estIdx > 0) lines[estIdx - 1] else ""
-                lyrCurrView.text = lines[estIdx]
-                lyrNextView.text = if (estIdx + 1 < lines.size) lines[estIdx + 1] else ""
-                lyricsBox.visibility = View.VISIBLE
-            } else {
-                lyricsBox.visibility = View.GONE
-            }
-        } else {
-            lyricsBox.visibility = View.GONE
-        }
-    }
-
     private fun openDrawer() {
         drawerVisible = true
         drawerBox.visibility = View.VISIBLE
+        updateBridgeHintVisibility()
         engine.sendControlCommand("STATUS")
         refreshDrawer()
     }
@@ -554,6 +409,11 @@ class MainActivity : Activity() {
     private fun closeDrawer() {
         drawerVisible = false
         drawerBox.visibility = View.GONE
+        updateBridgeHintVisibility()
+    }
+
+    private fun sendLedConfigToPi() {
+        engine.sendControlCommand("LED_CFG:$piLedCount:$piLedBrightness:$piLedMode")
     }
 
     private fun refreshDrawer() {
@@ -578,16 +438,29 @@ class MainActivity : Activity() {
         val pmLabel = if (ProjectMBridge.nativeLoaded && projectM.presetCount > 0) {
             "[${projectM.presetIndex + 1}/${projectM.presetCount}] ${projectM.currentPresetDisplayName()}"
         } else {
-            "Not bundled (build native .so)"
+            "Unavailable"
         }
+        val syncMs = engine.avSyncMs
+        val syncStr = when {
+            syncMs > 0 -> "+${syncMs}ms (Delay Visuals)"
+            syncMs < 0 -> "${syncMs}ms (Delay Audio)"
+            else -> "0ms (Locked)"
+        }
+        val ledModeName = when (piLedMode) {
+            1 -> "Warm Ambient"
+            2 -> "Off"
+            else -> "Reactive"
+        }
+        val ledSuffix = if (engine.isUsbConnected) "" else " (USB needed)"
         val labels = listOf(
             "Visualizer [${renderer.presetIndex + 1}/${VisualizerRenderer.PRESET_NAMES.size}]:  $pName",
             "MilkDrop .milk Sub-Preset:  $pmLabel",
             "Color Palette [${renderer.paletteIndex + 1}/${ColorPalette.PALETTES.size}]:  $palName",
             "Render Quality:  $qStr",
-            "Auto-Adapt Palette & Preset:  ${if (autoAdaptToSong) "ON" else "OFF"}",
-            "Lyrics Overlay:  ${if (lyricsEnabled) "ON" else "OFF"}",
-            "Audio ID:  Identify Now  (${idStatus})",
+            "A/V Sync Offset:  $syncStr",
+            "LED Strip Mode:  $ledModeName$ledSuffix",
+            "LED Brightness:  $piLedBrightness / 255$ledSuffix",
+            "LED Count:  $piLedCount LEDs$ledSuffix",
             "Raspberry Pi Wi-Fi:  $wifiDetail",
             "Bluetooth Emitter Wizard:  $btInfo",
             "Audio Input Mode:  ${engine.mode}  (${engine.activeSourceLabel})",
@@ -605,56 +478,68 @@ class MainActivity : Activity() {
     }
 
     private fun adjustDrawerItem(dir: Int) {
+        val step = if (dir == 0) 1 else dir
         when (drawerSelected) {
             0 -> {
                 val n = VisualizerRenderer.PRESET_NAMES.size
-                renderer.presetIndex = (renderer.presetIndex + dir + n) % n
+                renderer.presetIndex = (renderer.presetIndex + step + n) % n
                 prefs.edit().putInt("preset_idx", renderer.presetIndex).apply()
             }
             1 -> {
-                projectM.stepPreset(if (dir == 0) 1 else dir)
+                projectM.stepPreset(step)
                 renderer.presetIndex = VisualizerRenderer.PRESET_NAMES.size - 1
                 prefs.edit().putInt("preset_idx", renderer.presetIndex).apply()
             }
             2 -> {
                 val n = ColorPalette.PALETTES.size
-                renderer.paletteIndex = (renderer.paletteIndex + dir + n) % n
+                renderer.paletteIndex = (renderer.paletteIndex + step + n) % n
                 prefs.edit().putInt("palette_idx", renderer.paletteIndex).apply()
-                updateNowPlayingCard()
             }
             3 -> {
-                val nextQ = (renderer.renderQuality + (if (dir == 0) 1 else dir) + 4) % 4
+                val nextQ = (renderer.renderQuality + step + 4) % 4
                 applyRenderQuality(nextQ)
                 prefs.edit().putInt("render_quality", nextQ).apply()
             }
             4 -> {
-                autoAdaptToSong = !autoAdaptToSong
-                prefs.edit().putBoolean("auto_adapt", autoAdaptToSong).apply()
+                val nextSync = if (dir == 0) 0 else (engine.avSyncMs + dir * 10).coerceIn(-200, 200)
+                engine.avSyncMs = nextSync
+                prefs.edit().putInt("av_sync_ms", nextSync).apply()
             }
             5 -> {
-                lyricsEnabled = !lyricsEnabled
-                prefs.edit().putBoolean("lyrics_enabled", lyricsEnabled).apply()
+                piLedMode = (piLedMode + step + 3) % 3
+                sendLedConfigToPi()
             }
-            6 -> if (dir == 0) recognizer.identifyNow()
+            6 -> {
+                val delta = if (dir == 0) 15 else dir * 15
+                piLedBrightness = (piLedBrightness + delta).coerceIn(0, 255)
+                sendLedConfigToPi()
+            }
             7 -> {
+                val delta = if (dir == 0) 10 else dir * 10
+                val nextCount = (piLedCount + delta).coerceIn(10, 300)
+                piLedCount = nextCount
+                ledMapper.setLedCount(nextCount)
+                sendLedConfigToPi()
+            }
+            8 -> {
                 val order = listOf("auto", "on", "off")
                 val cur = order.indexOf(piWifiMode).coerceAtLeast(0)
-                val next = order[(cur + (if (dir == 0) 1 else dir) + order.size) % order.size]
+                val next = order[(cur + step + order.size) % order.size]
                 piWifiMode = next
                 engine.sendControlCommand("WIFI:${next.uppercase()}")
             }
-            8 -> if (dir == 0) {
+            9 -> if (dir == 0) {
                 closeDrawer()
                 openWizard()
             }
-            9 -> {
+            10 -> {
                 engine.cycleMode()
             }
-            10 -> {
+            11 -> {
                 renderer.autoCycle = !renderer.autoCycle
                 prefs.edit().putBoolean("auto_cycle", renderer.autoCycle).apply()
             }
-            11 -> if (dir == 0) {
+            12 -> if (dir == 0) {
                 closeDrawer()
                 triggerBenchmark()
             }
@@ -667,6 +552,7 @@ class MainActivity : Activity() {
         wizardVisible = true
         wizardSelected = 0
         wizardBox.visibility = View.VISIBLE
+        updateBridgeHintVisibility()
         wizardStatus.text = "Starting Bluetooth scan on Pi Zero W..."
         engine.sendControlCommand("BT_SCAN")
         refreshWizardList()
@@ -675,6 +561,7 @@ class MainActivity : Activity() {
     private fun closeWizard() {
         wizardVisible = false
         wizardBox.visibility = View.GONE
+        updateBridgeHintVisibility()
     }
 
     private fun refreshWizardList() {
@@ -691,8 +578,8 @@ class MainActivity : Activity() {
                 i < btDevices.size -> {
                     val d = btDevices[i]
                     val tag = when {
-                        d.connected -> " [CONNECTED]"
-                        d.paired -> " [PAIRED]"
+                        d.connected -> " [CONNECTED • ◀ Forget]"
+                        d.paired -> " [PAIRED • ◀ Forget]"
                         else -> ""
                     }
                     "${d.name}  (${d.mac})$tag"
@@ -731,11 +618,9 @@ class MainActivity : Activity() {
         benchOverlayVisible = true
         // Hide all Android View overlays during measurement so MesonHwc2 uses pure DEVICE composition
         hudView.visibility = View.GONE
-        nowPlayingBox.visibility = View.GONE
-        lyricsBox.visibility = View.GONE
+        bridgeHintBox.visibility = View.GONE
         benchResultBox.visibility = View.GONE
         handler.removeCallbacks(hideHudRunnable)
-        handler.removeCallbacks(hideNowPlayingRunnable)
         renderer.startBenchmark(
             onProgress = { msg ->
                 android.util.Log.i("VinylVizBench", msg)
@@ -764,7 +649,6 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        recognizer.stop()
         engine.stop()
         projectM.destroy()
         super.onDestroy()
@@ -773,13 +657,6 @@ class MainActivity : Activity() {
     override fun dump(prefix: String, fd: FileDescriptor?, writer: PrintWriter, args: Array<out String>?) {
         super.dump(prefix, fd, writer, args)
         writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive}")
-        val tr = currentTrack
-        val trLine = if (tr != null) {
-            "title=${tr.title} artist=${tr.artist} genre=${tr.genre} syncedLines=${tr.lyrics?.synced?.size ?: 0} preset=${renderer.presetIndex} pal=${renderer.paletteIndex}"
-        } else {
-            "status=$idStatus"
-        }
-        writer.println("${prefix}VinylVizTrack: $trLine")
         writer.println("${prefix}VinylVizPi: $piSummary")
         if (renderer.isBenchmarking) {
             writer.println("${prefix}VinylVizBench: RUNNING")
@@ -791,13 +668,8 @@ class MainActivity : Activity() {
     private fun showHud() {
         updateHudText()
         hudView.visibility = View.VISIBLE
-        nowPlayingBox.visibility = View.VISIBLE
         handler.removeCallbacks(hideHudRunnable)
-        handler.removeCallbacks(hideNowPlayingRunnable)
         handler.postDelayed(hideHudRunnable, 4500)
-        if (currentTrack != null) {
-            handler.postDelayed(hideNowPlayingRunnable, 10000L)
-        }
     }
 
     private fun updateHudText() {
@@ -816,6 +688,7 @@ class MainActivity : Activity() {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
                 benchOverlayVisible = false
                 benchResultBox.visibility = View.GONE
+                updateBridgeHintVisibility()
                 return true
             }
             return true
@@ -831,6 +704,17 @@ class MainActivity : Activity() {
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
                     wizardSelected = (wizardSelected + 1) % totalRows
                     refreshWizardList()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (wizardSelected < btDevices.size && btDevices[wizardSelected].paired) {
+                        val dev = btDevices[wizardSelected]
+                        wizardStatus.text = "Forgetting ${dev.name} (${dev.mac})..."
+                        engine.sendControlCommand("BT_FORGET:${dev.mac}")
+                        handler.postDelayed({
+                            if (wizardVisible) engine.sendControlCommand("BT_SCAN")
+                        }, 600)
+                    }
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
@@ -913,6 +797,11 @@ class MainActivity : Activity() {
                 return true
             }
             KeyEvent.KEYCODE_BACK -> {
+                if (bridgeHintBox.visibility == View.VISIBLE) {
+                    bridgeHintDismissed = true
+                    bridgeHintBox.visibility = View.GONE
+                    return true
+                }
                 if (hudView.visibility != View.VISIBLE) {
                     showHud()
                     return true

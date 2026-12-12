@@ -47,7 +47,7 @@ class LedColorMapper(initialLedCount: Int = 60) {
         metrics: AudioAnalyzer.FrameMetrics,
     ): ByteArray {
         val palette = ColorPalette.PALETTES[paletteIndex.mod(ColorPalette.PALETTES.size)]
-        val baseHue = when (presetIndex % 16) {
+        val baseHue = when (presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)) {
             0 -> 0.82f  // MilkDrop Plasma
             1 -> 0.72f  // WMP Alchemy Nebula
             2 -> 0.56f  // WMP Bars & Waves
@@ -63,6 +63,8 @@ class LedColorMapper(initialLedCount: Int = 60) {
             12 -> 0.50f // MilkDrop Hyperspace Tunnel
             13 -> 0.07f // Vinyl Groove Radial
             14 -> 0.66f // GLES 3.2 Compute Particle Galaxy
+            15 -> 0.01f // Locomotion White Dot Tunnel (vermilion red)
+            16 -> 0.08f // Locomotion Amber Radial Blocks (amber gold)
             else -> 0.85f // MilkDrop Native .milk (projectM)
         }
 

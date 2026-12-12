@@ -9,6 +9,6 @@
 - **Upstream:** https://github.com/projectM-visualizer/presets-cream-of-the-crop (curated subset)
 - **License Notice:** Per the upstream `LICENSE.md`, classic MilkDrop presets were released freely into the community/public domain over two decades while individual preset authors retain original copyright claims. Contact upstream or open an issue if any preset should be removed.
 
-## 3. Synced Lyrics & Song Identification
-- **Synced Lyrics:** Powered by [LRCLIB](https://lrclib.net) (free, zero-API-key community LRC database).
-- **Audio ID:** Uses Shazam v5 landmark fingerprinting compatible with open implementations such as `SongRec`. Please be mindful of rate limits and fair-use expectations when querying external services.
+## 3. Bluetooth & Embedded Linux Stack (Raspberry Pi Bridge)
+- **BlueZ + BlueALSA (`bluez-alsa-utils`):** Receives wireless A2DP stereo audio on Raspberry Pi OS and exposes an ALSA capture PCM without requiring PulseAudio or PipeWire.
+- **Linux USB FunctionFS (`g_ffs` / `libcomposite`):** Exposes custom Bulk IN/OUT USB endpoints directly to Android's `UsbManager` without requiring USB Audio Class kernel modules on the TV.

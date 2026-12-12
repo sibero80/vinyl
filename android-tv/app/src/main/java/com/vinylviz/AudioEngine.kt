@@ -7,6 +7,7 @@ import android.media.AudioTrack
 import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.sin
@@ -26,10 +27,14 @@ class AudioEngine(
         private const val RING_FRAMES = 65536     // ~1.48s stereo ring @ 44.1 kHz
         private const val TARGET_FILL = 22050     // ~500ms target jitter buffer
         private const val PREBUFFER_FRAMES = 18000 // ~408ms hysteresis before start/recovery
-        private const val MONO_16K_CAP = 131072   // ~8.19s @ 16 kHz mono for Audio ID
+        private const val DELAY_FRAMES = 16384    // ~341ms @ 48 kHz for +/-200ms A/V sync offset
     }
 
     @Volatile var mode = InputMode.AUTO
+    @Volatile var avSyncMs = 0
+        set(value) {
+            field = value.coerceIn(-200, 200)
+        }
     @Volatile var activeSourceLabel = "DEMO SYNTH"
         private set
     @Volatile var activeRate = OUT_RATE
@@ -69,15 +74,6 @@ class AudioEngine(
     private var lastRxMs = 0L
     private var maxRxGapMs = 0L
     private val ringLock = Any()
-
-    // 16 kHz mono ring for Shazam Audio ID capture
-    private val cap16k = ShortArray(MONO_16K_CAP)
-    private var capWriteIdx = 0
-    private var capWrittenTotal = 0L
-    private var capLastSampleWallMs = 0L
-    private var decimateAcc = 0L
-    private var decimateCount = 0
-    private val capLock = Any()
 
     @Volatile private var incomingRate = OUT_RATE
     @Volatile private var lastExternalMs = 0L
@@ -146,41 +142,6 @@ class AudioEngine(
     fun rescanUsb() {
         if (!usbTransport.isConnected) {
             usbTransport.scanAttached()
-        }
-    }
-
-    fun capture16kClip(seconds: Int = 5): Pair<ShortArray, Long>? {
-        val want = (seconds.coerceIn(3, 7)) * 16000
-        synchronized(capLock) {
-            if (capWrittenTotal < want) return null
-            if (System.currentTimeMillis() - capLastSampleWallMs > 1500L) return null
-            val out = ShortArray(want)
-            val startIdx = (capWriteIdx - want + MONO_16K_CAP) and (MONO_16K_CAP - 1)
-            for (i in 0 until want) {
-                out[i] = cap16k[(startIdx + i) and (MONO_16K_CAP - 1)]
-            }
-            val clipStartMs = capLastSampleWallMs - (want * 1000L / 16000L)
-            return Pair(out, clipStartMs)
-        }
-    }
-
-    private fun push16kFrom48k(pcm: ShortArray, frames: Int) {
-        val nowMs = System.currentTimeMillis()
-        synchronized(capLock) {
-            for (i in 0 until frames) {
-                val mono = (pcm[i * 2].toInt() + pcm[i * 2 + 1].toInt()) / 2
-                decimateAcc += mono
-                decimateCount++
-                if (decimateCount >= 3) {
-                    val s = (decimateAcc / 3L).toInt().coerceIn(-32768, 32767).toShort()
-                    cap16k[capWriteIdx] = s
-                    capWriteIdx = (capWriteIdx + 1) and (MONO_16K_CAP - 1)
-                    capWrittenTotal++
-                    decimateAcc = 0L
-                    decimateCount = 0
-                }
-            }
-            capLastSampleWallMs = nowMs
         }
     }
 
@@ -292,10 +253,48 @@ class AudioEngine(
 
         val blockFrames = 512
         val outPcm = ShortArray(blockFrames * 2)
+        val delayedPcm = ShortArray(blockFrames * 2)
+        val syncBuf = ShortArray(DELAY_FRAMES * 2)
+        var syncW = 0
         var fracPos = 0.0
         var demoT = 0.0
         var lastLogMs = System.currentTimeMillis()
         val notes = doubleArrayOf(110.0, 130.81, 164.81, 196.0, 220.0, 196.0, 164.81, 146.83)
+
+        fun emitAligned(pcm: ShortArray) {
+            for (i in 0 until blockFrames) {
+                val wi = (syncW + i) and (DELAY_FRAMES - 1)
+                syncBuf[wi * 2] = pcm[i * 2]
+                syncBuf[wi * 2 + 1] = pcm[i * 2 + 1]
+            }
+            val baseW = syncW
+            syncW = (syncW + blockFrames) and (DELAY_FRAMES - 1)
+            val offMs = avSyncMs.coerceIn(-200, 200)
+            if (offMs == 0) {
+                analyzer.pushStereoPcm16(pcm, blockFrames)
+                onPcmBlock?.invoke(pcm, blockFrames)
+                track.write(pcm, 0, pcm.size)
+                return
+            }
+            val delay = (abs(offMs) * OUT_RATE) / 1000
+            val readBase = (baseW - delay + DELAY_FRAMES) and (DELAY_FRAMES - 1)
+            for (i in 0 until blockFrames) {
+                val ri = (readBase + i) and (DELAY_FRAMES - 1)
+                delayedPcm[i * 2] = syncBuf[ri * 2]
+                delayedPcm[i * 2 + 1] = syncBuf[ri * 2 + 1]
+            }
+            if (offMs > 0) {
+                // Delay visuals so they match external soundbar/AVR audio latency
+                analyzer.pushStereoPcm16(delayedPcm, blockFrames)
+                onPcmBlock?.invoke(delayedPcm, blockFrames)
+                track.write(pcm, 0, pcm.size)
+            } else {
+                // Delay audio so it matches TV video processing latency
+                analyzer.pushStereoPcm16(pcm, blockFrames)
+                onPcmBlock?.invoke(pcm, blockFrames)
+                track.write(delayedPcm, 0, delayedPcm.size)
+            }
+        }
 
         while (running.get()) {
             val now = System.currentTimeMillis()
@@ -321,8 +320,7 @@ class AudioEngine(
                 }
                 if (!isPrimed) {
                     outPcm.fill(0)
-                    analyzer.pushStereoPcm16(outPcm, blockFrames)
-                    track.write(outPcm, 0, outPcm.size)
+                    emitAligned(outPcm)
                 } else {
                     // Smooth proportional drift correction keeps ring buffer near TARGET_FILL
                     val err = (available - TARGET_FILL).toDouble() / TARGET_FILL
@@ -360,10 +358,7 @@ class AudioEngine(
                         available = ringFill
                         isPrimed = primed
                     }
-                    push16kFrom48k(outPcm, blockFrames)
-                    analyzer.pushStereoPcm16(outPcm, blockFrames)
-                    onPcmBlock?.invoke(outPcm, blockFrames)
-                    track.write(outPcm, 0, outPcm.size)
+                    emitAligned(outPcm)
                 }
 
                 if (now - lastLogMs >= 2000L) {
@@ -433,9 +428,7 @@ class AudioEngine(
                 }
             }
 
-            analyzer.pushStereoPcm16(outPcm, blockFrames)
-            onPcmBlock?.invoke(outPcm, blockFrames)
-            track.write(outPcm, 0, outPcm.size)
+            emitAligned(outPcm)
         }
 
         track.stop()

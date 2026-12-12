@@ -54,6 +54,7 @@ static volatile sig_atomic_t g_running = 1;
 /* Config */
 static int  g_led_count      = 60;
 static int  g_led_brightness = 180;
+static int  g_led_mode       = 0; /* 0 = Reactive, 1 = Warm Ambient, 2 = Off */
 static char g_chromecast_ip[64] = "";
 static int  g_udp_port       = 5000;
 static int  g_led_udp_port   = 5001;
@@ -118,6 +119,9 @@ static void load_config(void) {
         } else if (strcmp(k, "LED_BRIGHTNESS") == 0) {
             int b = atoi(v);
             if (b >= 0 && b <= 255) g_led_brightness = b;
+        } else if (strcmp(k, "LED_MODE") == 0) {
+            int m = atoi(v);
+            if (m >= 0 && m <= 2) g_led_mode = m;
         } else if (strcmp(k, "CHROMECAST_IP") == 0) {
             snprintf(g_chromecast_ip, sizeof(g_chromecast_ip), "%s", v);
         } else if (strcmp(k, "UDP_PORT") == 0) {
@@ -232,16 +236,19 @@ static void set_wifi_paused(int pause) {
         : "[radio] Wi-Fi resumed");
 }
 
-static void persist_wifi_mode(int mode) {
-    g_wifi_pause_on_usb = mode;
+static void persist_conf_int(const char *key, int val) {
+    char prefix[64];
+    int plen = snprintf(prefix, sizeof(prefix), "%s=", key);
+    if (plen <= 0 || (size_t)plen >= sizeof(prefix)) return;
+
     FILE *in = fopen(CONF_PATH, "r");
     char lines[64][256];
     int n = 0;
     int replaced = 0;
     if (in) {
         while (n < 63 && fgets(lines[n], sizeof(lines[n]), in)) {
-            if (strncmp(lines[n], "WIFI_PAUSE_ON_USB_AUDIO=", 24) == 0) {
-                snprintf(lines[n], sizeof(lines[n]), "WIFI_PAUSE_ON_USB_AUDIO=%d\n", mode);
+            if (strncmp(lines[n], prefix, (size_t)plen) == 0) {
+                snprintf(lines[n], sizeof(lines[n]), "%s=%d\n", key, val);
                 replaced = 1;
             }
             n++;
@@ -249,13 +256,18 @@ static void persist_wifi_mode(int mode) {
         fclose(in);
     }
     if (!replaced && n < 64) {
-        snprintf(lines[n++], sizeof(lines[n]), "WIFI_PAUSE_ON_USB_AUDIO=%d\n", mode);
+        snprintf(lines[n++], sizeof(lines[n]), "%s=%d\n", key, val);
     }
     FILE *out = fopen(CONF_PATH, "w");
     if (out) {
         for (int i = 0; i < n; i++) fputs(lines[i], out);
         fclose(out);
     }
+}
+
+static void persist_wifi_mode(int mode) {
+    g_wifi_pause_on_usb = mode;
+    persist_conf_int("WIFI_PAUSE_ON_USB_AUDIO", mode);
 }
 
 static void json_escape(const char *src, char *dst, size_t dst_sz) {
@@ -368,7 +380,7 @@ static void send_status_rsp(void) {
             while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
             if (strncmp(line, "Device ", 7) == 0 && strlen(line) >= 24) {
                 snprintf(bt_mac, sizeof(bt_mac), "%.17s", line + 7);
-                if (strlen(line) > 25) snprintf(bt_name, sizeof(bt_name), "%s", line + 25);
+                if (strlen(line) > 25) snprintf(bt_name, sizeof(bt_name), "%.95s", line + 25);
                 bt_connected = valid_mac(bt_mac);
             }
         }
@@ -389,13 +401,20 @@ static void send_status_rsp(void) {
     json_escape(ip, esc_ip, sizeof(esc_ip));
     json_escape(bt_name, esc_name, sizeof(esc_name));
 
-    char json[560];
+    pthread_mutex_lock(&g_led_lock);
+    int led_count = g_led_count;
+    int led_bright = g_led_brightness;
+    int led_mode = g_led_mode;
+    pthread_mutex_unlock(&g_led_lock);
+
+    char json[640];
     snprintf(json, sizeof(json),
              "{\"type\":\"status\",\"wifi_mode\":\"%s\",\"wifi_up\":%s,\"ip\":\"%s\","
              "\"paired_count\":%d,\"bt_connected\":%s,\"bt_mac\":\"%s\",\"bt_name\":\"%s\","
-             "\"bt_rssi\":%d,\"bt_lq\":%d,\"led_count\":%d}",
+             "\"bt_rssi\":%d,\"bt_lq\":%d,\"led_count\":%d,\"led_brightness\":%d,\"led_mode\":%d}",
              wmode, wifi_up ? "true" : "false", esc_ip,
-             paired_count, bt_connected ? "true" : "false", bt_mac, esc_name, rssi, lq, g_led_count);
+             paired_count, bt_connected ? "true" : "false", bt_mac, esc_name,
+             rssi, lq, led_count, led_bright, led_mode);
     send_usb_rsp(json);
 }
 
@@ -465,28 +484,59 @@ static void *bt_scan_worker(void *arg) {
     return NULL;
 }
 
+static int is_bt_device_connected(const char *mac) {
+    char conn_chk[512] = "";
+    FILE *fp = popen("bluetoothctl devices Connected 2>/dev/null", "r");
+    if (!fp) return 0;
+    size_t r = fread(conn_chk, 1, sizeof(conn_chk) - 1, fp);
+    conn_chk[r] = '\0';
+    pclose(fp);
+    return (strstr(conn_chk, mac) != NULL);
+}
+
 static void *bt_pair_worker(void *arg) {
     char *mac = (char *)arg;
     char cmd[128];
+    char conn_out[512] = "";
     send_usb_rsp("{\"type\":\"pair\",\"state\":\"pairing\"}");
     (void)system("bluetoothctl power on >/dev/null 2>&1");
     snprintf(cmd, sizeof(cmd), "bluetoothctl trust %s >/dev/null 2>&1", mac);
     (void)system(cmd);
     snprintf(cmd, sizeof(cmd), "bluetoothctl pair %s >/dev/null 2>&1", mac);
     (void)system(cmd);
-    snprintf(cmd, sizeof(cmd), "bluetoothctl connect %s >/dev/null 2>&1", mac);
-    int rc = system(cmd);
-    (void)system("bluetoothctl discoverable off >/dev/null 2>&1");
-    (void)system("bluetoothctl pairable off >/dev/null 2>&1");
+    snprintf(cmd, sizeof(cmd), "bluetoothctl connect %s 2>&1", mac);
+    FILE *cp = popen(cmd, "r");
+    int rc = -1;
+    if (cp) {
+        size_t r = fread(conn_out, 1, sizeof(conn_out) - 1, cp);
+        conn_out[r] = '\0';
+        rc = pclose(cp);
+    }
 
-    char conn_chk[256] = "";
-    FILE *fp = popen("bluetoothctl devices Connected 2>/dev/null", "r");
-    int ok = (rc == 0);
-    if (fp) {
-        size_t r = fread(conn_chk, 1, sizeof(conn_chk) - 1, fp);
-        conn_chk[r] = '\0';
-        pclose(fp);
-        if (strstr(conn_chk, mac) != NULL) ok = 1;
+    int ok = (rc == 0) || is_bt_device_connected(mac);
+    if (!ok) {
+        /* Recover from stale link key / br-connection-key-missing by cleanly re-pairing once */
+        fprintf(stderr, "[bt] initial connect failed (%s); resetting bond for %s\n",
+                strstr(conn_out, "key-missing") ? "key-missing" : "retry", mac);
+        snprintf(cmd, sizeof(cmd), "bluetoothctl remove %s >/dev/null 2>&1", mac);
+        (void)system(cmd);
+        (void)system("bluetoothctl pairable on >/dev/null 2>&1");
+        (void)system("bluetoothctl discoverable on >/dev/null 2>&1");
+        (void)system("bluetoothctl --timeout 4 scan on >/dev/null 2>&1");
+        snprintf(cmd, sizeof(cmd), "bluetoothctl pair %s >/dev/null 2>&1", mac);
+        (void)system(cmd);
+        snprintf(cmd, sizeof(cmd), "bluetoothctl trust %s >/dev/null 2>&1", mac);
+        (void)system(cmd);
+        snprintf(cmd, sizeof(cmd), "bluetoothctl connect %s >/dev/null 2>&1", mac);
+        rc = system(cmd);
+        ok = (rc == 0) || is_bt_device_connected(mac);
+    }
+
+    if (ok) {
+        (void)system("bluetoothctl discoverable off >/dev/null 2>&1");
+    } else {
+        (void)system("bluetoothctl pairable on >/dev/null 2>&1");
+        (void)system("bluetoothctl discoverable on >/dev/null 2>&1");
     }
 
     char json[128];
@@ -547,6 +597,27 @@ static void handle_control_packet(const uint8_t *buf, ssize_t len) {
             char rmcmd[96];
             snprintf(rmcmd, sizeof(rmcmd), "bluetoothctl remove %s >/dev/null 2>&1", mac);
             (void)system(rmcmd);
+            (void)system("bluetoothctl pairable on >/dev/null 2>&1");
+            (void)system("bluetoothctl discoverable on >/dev/null 2>&1");
+            send_status_rsp();
+        }
+    } else if (strncmp(cmd, "LED_CFG:", 8) == 0) {
+        int cnt = 0, br = 0, md = 0;
+        if (sscanf(cmd + 8, "%d:%d:%d", &cnt, &br, &md) == 3) {
+            if (cnt < 1) cnt = 1;
+            if (cnt > MAX_LEDS) cnt = MAX_LEDS;
+            if (br < 0) br = 0;
+            if (br > 255) br = 255;
+            if (md < 0) md = 0;
+            if (md > 2) md = 2;
+            pthread_mutex_lock(&g_led_lock);
+            g_led_count = cnt;
+            g_led_brightness = br;
+            g_led_mode = md;
+            pthread_mutex_unlock(&g_led_lock);
+            persist_conf_int("LED_COUNT", cnt);
+            persist_conf_int("LED_BRIGHTNESS", br);
+            persist_conf_int("LED_MODE", md);
             send_status_rsp();
         }
     }
@@ -745,38 +816,59 @@ static void *led_spi_thread(void *arg) {
     build_spi_lut(lut);
 
     const size_t reset_bytes = 32;
-    size_t tx_len = (size_t)g_led_count * 9 + reset_bytes;
-    uint8_t *tx = calloc(1, tx_len);
+    size_t max_tx_len = (size_t)MAX_LEDS * 9 + reset_bytes;
+    uint8_t *tx = calloc(1, max_tx_len);
     uint8_t frame[MAX_LEDS * 3];
+    int prev_led_count = g_led_count;
 
     float phase = 0.0f;
     while (g_running) {
         uint64_t now = now_ms();
         uint64_t since_led = now - g_last_led_pkt_ms;
         uint64_t since_aud = now - g_last_audio_ms;
-        int eff_bright = g_led_brightness;
 
-        if (since_led < 2500 && g_last_led_pkt_ms > 0) {
-            pthread_mutex_lock(&g_led_lock);
-            memcpy(frame, g_led_rgb, (size_t)g_led_count * 3);
-            eff_bright = (g_led_brightness * (int)g_host_brightness) / 255;
-            pthread_mutex_unlock(&g_led_lock);
+        pthread_mutex_lock(&g_led_lock);
+        int led_count = g_led_count;
+        int led_bright = g_led_brightness;
+        int led_mode = g_led_mode;
+        int host_bright = (int)g_host_brightness;
+        if (led_mode == 0 && since_led < 2500 && g_last_led_pkt_ms > 0) {
+            memcpy(frame, g_led_rgb, (size_t)led_count * 3);
+        }
+        pthread_mutex_unlock(&g_led_lock);
+
+        int eff_bright = led_bright;
+        if (led_mode == 2) {
+            memset(frame, 0, (size_t)MAX_LEDS * 3);
+        } else if (led_mode == 1) {
+            phase += 0.025f;
+            for (int i = 0; i < led_count; i++) {
+                float pos = (float)i / (float)led_count;
+                float shimmer = 0.72f + 0.28f * sinf(phase + pos * 6.283f);
+                frame[i * 3 + 0] = (uint8_t)(255.0f * shimmer);
+                frame[i * 3 + 1] = (uint8_t)((120.0f + 35.0f * sinf(phase * 0.7f + pos * 3.14f)) * shimmer);
+                frame[i * 3 + 2] = (uint8_t)(28.0f * shimmer);
+            }
+        } else if (since_led < 2500 && g_last_led_pkt_ms > 0) {
+            eff_bright = (led_bright * host_bright) / 255;
         } else if (since_aud < 5000 && g_signal_present) {
             /* Standalone warm vinyl audio-reactive fallback */
             float e = g_audio_energy * 2.5f;
             if (e > 1.0f) e = 1.0f;
             phase += 0.015f + e * 0.04f;
-            for (int i = 0; i < g_led_count; i++) {
-                float pos = (float)i / (float)g_led_count;
+            for (int i = 0; i < led_count; i++) {
+                float pos = (float)i / (float)led_count;
                 float hue = 0.85f + 0.25f * sinf(phase + pos * 6.283f);
                 float val = 0.15f + 0.85f * e * (0.5f + 0.5f * cosf(pos * 12.56f - phase * 2.0f));
                 hsv_to_rgb(hue, 0.9f, val, &frame[i * 3], &frame[i * 3 + 1], &frame[i * 3 + 2]);
             }
         } else {
-            memset(frame, 0, (size_t)g_led_count * 3);
+            memset(frame, 0, (size_t)led_count * 3);
         }
 
-        for (int i = 0; i < g_led_count; i++) {
+        int clear_count = (prev_led_count > led_count) ? prev_led_count : led_count;
+        if (clear_count > MAX_LEDS) clear_count = MAX_LEDS;
+        for (int i = 0; i < led_count; i++) {
             uint8_t r = (uint8_t)((frame[i * 3] * eff_bright) / 255);
             uint8_t g = (uint8_t)((frame[i * 3 + 1] * eff_bright) / 255);
             uint8_t b = (uint8_t)((frame[i * 3 + 2] * eff_bright) / 255);
@@ -786,17 +878,25 @@ static void *led_spi_thread(void *arg) {
             memcpy(tx + off + 3, lut[r], 3);
             memcpy(tx + off + 6, lut[b], 3);
         }
-        memset(tx + (size_t)g_led_count * 9, 0, reset_bytes);
+        for (int i = led_count; i < clear_count; i++) {
+            size_t off = (size_t)i * 9;
+            memcpy(tx + off + 0, lut[0], 3);
+            memcpy(tx + off + 3, lut[0], 3);
+            memcpy(tx + off + 6, lut[0], 3);
+        }
+        prev_led_count = led_count;
+        size_t tx_len = (size_t)clear_count * 9 + reset_bytes;
+        memset(tx + (size_t)clear_count * 9, 0, reset_bytes);
         (void)write(spi_fd, tx, tx_len);
         usleep(33000); /* ~30 fps */
     }
 
     /* Clear strip on exit */
-    memset(tx, 0, tx_len);
-    for (int i = 0; i < g_led_count * 3; i++) {
+    for (int i = 0; i < MAX_LEDS * 3; i++) {
         memcpy(tx + (size_t)i * 3, lut[0], 3);
     }
-    (void)write(spi_fd, tx, tx_len);
+    memset(tx + (size_t)MAX_LEDS * 9, 0, reset_bytes);
+    (void)write(spi_fd, tx, max_tx_len);
     free(tx);
     close(spi_fd);
     return NULL;
