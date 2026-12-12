@@ -65,10 +65,10 @@ LP Turntable ──(BT A2DP @ 44.1kHz)──► Raspberry Pi Zero W / 2 W (BlueA
 
 ## Features & Visualizers
 
-### 18 Hardware-Accelerated OpenGL ES 3.2 Presets
-Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): off-thread radix-2 FFT + log-bin LUT DSP, `256×1` L1-cached palette LUT textures, `32×18` vertex warp mesh, branchless dihedral kaleidoscope folding, `GL_OES_get_program_binary` shader disk cache, adaptive FBO `projectM` upscaling, and pure `MesonHwc2` `DEVICE` hardware scanout.
+### 23 Hardware-Accelerated OpenGL ES 3.2 Presets
+Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): off-thread radix-2 FFT + log-bin LUT DSP, `256×1` L1-cached palette LUT textures, `32×18` vertex warp mesh, branchless dihedral kaleidoscope folding, `64×128` spectrogram ring texture, `GL_OES_get_program_binary` shader disk cache, adaptive FBO `projectM` upscaling, and pure `MesonHwc2` `DEVICE` hardware scanout.
 
-| # | Preset | Verified Chromecast `720p HWC` FPS |
+| # | Preset | Chromecast `720p HWC` FPS |
 |---:|---|---:|
 | 1 | MilkDrop: Plasma Warp | **59.9 fps** |
 | 2 | WMP: Alchemy Nebula | **60.0 fps** |
@@ -87,9 +87,14 @@ Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): off-thread r
 | 15 | GLES 3.2: Compute Galaxy *(4,096 SSBO particles)* | **59.9 fps** |
 | 16 | Locomotion: White Dot Tunnel *(Y2K curved dot-matrix tunnel)* | **59.9 fps** |
 | 17 | Locomotion: Amber Radial Blocks *(Y2K stepped ring tunnel)* | **59.9 fps** |
-| 18 | MilkDrop Native (`libprojectM` v4, 20 `.milk` presets)* | **59.9 fps** |
+| 18 | Pulse: Studio Analyzer *(MiniMeters/Pulse 3-pane goniometer + VU + K/S/H + dB spectrum)* | *60 FPS target (new in v3.2)* |
+| 19 | GLava: Radial Spectrum *(hollow bass ring + 64 radial bars)* | *60 FPS target (new in v3.2)* |
+| 20 | GLMViz: Waterfall Spectrogram *(scrolling 64×128 spectrogram + live trace)* | *60 FPS target (new in v3.2)* |
+| 21 | CRT: Vector Oscilloscope *(OscilloscopeMusic velocity-dwell phosphor XY beam)* | *60 FPS target (new in v3.2)* |
+| 22 | Onset: Rhythm World *(CurioCrafter/vgalizer kick, snare & hi-hat onset layers)* | *60 FPS target (new in v3.2)* |
+| 23 | MilkDrop Native (`libprojectM` v4, 20 `.milk` presets)* | **59.9 fps** |
 
-*\*Preset #18 activates automatically when `libprojectM-4.so` is compiled via `./scripts/build-projectm-android.sh`.*
+*\*Preset #23 activates automatically when `libprojectM-4.so` is compiled via `./scripts/build-projectm-android.sh`.*
 
 ### Smart Playback & TV-Remote Control
 - **10 Curated Color Palettes:** Switch between Preset Native, Neon Synthwave, Warm Vinyl Amber, WMP Ocean Mist, WMP Fire Storm, Acid Phosphor CRT, Velvet Midnight Jazz, Arctic Aurora, Psychedelic Sunset, and Monochrome Silver — applied simultaneously to OpenGL shaders and WS2812B LEDs.
@@ -139,8 +144,8 @@ cd vinyl/android-tv
 ./gradlew assembleDebug
 ```
 
-> **Optional — Enable Preset #18 (`libprojectM` Native `.milk` Support):**
-> The APK builds cleanly out-of-the-box with Presets #1–#17. To compile and bundle `libprojectM-4.so` (`armeabi-v7a` + `arm64-v8a`) for Preset #18, run:
+> **Optional — Enable Preset #23 (`libprojectM` Native `.milk` Support):**
+> The APK builds cleanly out-of-the-box with Presets #1–#22. To compile and bundle `libprojectM-4.so` (`armeabi-v7a` + `arm64-v8a`) for Preset #23, run:
 > ```bash
 > ./scripts/build-projectm-android.sh
 > cd android-tv && ./gradlew assembleDebug
@@ -159,19 +164,20 @@ Deploy to Chromecast / Android TV (enable **Developer options → Wireless debug
 3. Put your vinyl turntable into Bluetooth pairing mode. The **Turntable Setup Wizard** opens automatically when `paired_count == 0` (or press **OK → Bluetooth Emitter Wizard**).
 
 ### Remote Controls
-- **◀ / ▶:** Cycle visualizer presets (`1–18`)
+- **◀ / ▶:** Cycle visualizer presets (`1–23`)
 - **▲ / ▼:** Adjust visualizer sensitivity gain (`0.4x – 4.0x`)
-- **OK / Center / Menu:** Open 13-row Settings Drawer (Visualizers, MilkDrop sub-presets, Color Palettes, Render Quality `540p`/`720p HWC`/`900p`/`1080p`, A/V Sync Offset, LED Mode/Brightness/Count, Pi Wi-Fi, BT Wizard, Input Mode, Auto-Cycle, 18-Preset GPU Benchmark)
+- **OK / Center / Menu:** Open 13-row Settings Drawer (Visualizers, MilkDrop sub-presets, Color Palettes, Render Quality `540p`/`720p HWC`/`900p`/`1080p`, A/V Sync Offset, LED Mode/Brightness/Count, Pi Wi-Fi, BT Wizard, Input Mode, Auto-Cycle, 23-Preset GPU Benchmark)
 - **Play / Pause:** Toggle 20-second preset auto-cycle
 - **Back:** Hide bridge banner / close menus / show HUD
 
 ---
 
-## Testing Without Hardware (LAN UDP Mode)
-Even before building the Pi bridge, you can stream stereo audio + monitor `LED1` sync frames over LAN UDP from any computer:
-```bash
-python3 tools/send_test_audio.py --host <TV_IP> --listen-leds
-```
+## Testing Without Hardware (Built-in Demo Track & LAN UDP)
+- **Built-In Royalty-Free Demo Track:** On launch without a bridge attached (or when `Audio Input Mode` is `DEMO`), VinylViz automatically loops a bundled 32-second stereo synth-funk track (`assets/demo/vinyl_demo.ogg`, generated from scratch by [tools/generate_demo_track.py](tools/generate_demo_track.py)) so you can test all 23 visualizers, stereo goniometers, VU correlation meters, and onset detectors with zero hardware connected.
+- **LAN UDP Streamer:** You can also stream live test audio and monitor `LED1` sync frames over LAN UDP from any computer:
+  ```bash
+  python3 tools/send_test_audio.py --host <TV_IP> --listen-leds
+  ```
 
 ---
 

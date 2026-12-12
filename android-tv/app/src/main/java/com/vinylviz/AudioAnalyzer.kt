@@ -2,6 +2,7 @@ package com.vinylviz
 
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.ln
 import kotlin.math.max
@@ -70,6 +71,14 @@ class AudioAnalyzer {
     @Volatile var gain = 1.4f
 
     private var avgBass = 0.05f
+    private var holdPeakL = 0f
+    private var holdPeakR = 0f
+    private var avgKick = 0.05f
+    private var avgSnare = 0.04f
+    private var avgHihat = 0.03f
+    private var curKick = 0f
+    private var curSnare = 0f
+    private var curHihat = 0f
     private val lock = Any()
 
     private val dspRunning = AtomicBoolean(false)
@@ -186,6 +195,11 @@ class AudioAnalyzer {
 
         val g = gain
         var sqSum = 0f
+        var sqL = 0f
+        var sqR = 0f
+        var lrDot = 0f
+        var maxL = 0f
+        var maxR = 0f
         synchronized(lock) {
             val start = writeIdx
             for (i in 0 until FFT_SIZE) {
@@ -194,6 +208,11 @@ class AudioAnalyzer {
                 val r = (ringR[p] * g).coerceIn(-1f, 1f)
                 val mono = 0.5f * (l + r)
                 sqSum += mono * mono
+                sqL += l * l
+                sqR += r * r
+                lrDot += l * r
+                maxL = max(maxL, abs(l))
+                maxR = max(maxR, abs(r))
                 val rev = bitRev[i]
                 fftRe[rev] = mono * hann[i]
                 fftIm[rev] = 0f
@@ -230,10 +249,13 @@ class AudioAnalyzer {
             tex[x] = (next * 255f).toInt().coerceIn(0, 255).toByte()
         }
 
-        // Compute 64 bands + bass/mid/high + beat
+        // Compute 64 bands + bass/mid/high + kick/snare/hihat onset buckets
         var bSum = 0f
         var mSum = 0f
         var hSum = 0f
+        var kSum = 0f
+        var sSum = 0f
+        var hhSum = 0f
         for (i in 0 until 64) {
             val s0 = i * 8
             var peak = 0f
@@ -246,6 +268,9 @@ class AudioAnalyzer {
                 i < 36 -> mSum += peak
                 else -> hSum += peak
             }
+            if (i <= 5) kSum += peak
+            if (i in 14..32) sSum += peak
+            if (i >= 44) hhSum += peak
         }
 
         val bVal = (bSum / 12f).coerceIn(0f, 1f)
@@ -261,7 +286,33 @@ class AudioAnalyzer {
         val beatVal = max(beat * 0.84f, hit)
         beat = beatVal
 
-        val fm = FrameMetrics(bVal, mVal, hVal, beatVal, rms)
+        val rmsLVal = sqrt(sqL / FFT_SIZE).coerceIn(0f, 1f)
+        val rmsRVal = sqrt(sqR / FFT_SIZE).coerceIn(0f, 1f)
+        holdPeakL = max(holdPeakL * 0.965f, maxL).coerceIn(0f, 1f)
+        holdPeakR = max(holdPeakR * 0.965f, maxR).coerceIn(0f, 1f)
+        val corrVal = (lrDot / sqrt(sqL * sqR + 1e-6f)).coerceIn(-1f, 1f)
+
+        val kickBand = (kSum / 6f).coerceIn(0f, 1f)
+        val snareBand = (sSum / 19f).coerceIn(0f, 1f)
+        val hihatBand = (hhSum / 20f).coerceIn(0f, 1f)
+
+        avgKick = avgKick * 0.92f + kickBand * 0.08f
+        val kHit = if (kickBand > avgKick * 1.28f && kickBand > 0.14f) min(1f, (kickBand - avgKick) * 3.8f) else 0f
+        curKick = max(curKick * 0.80f, kHit)
+
+        avgSnare = avgSnare * 0.93f + snareBand * 0.07f
+        val sHit = if (snareBand > avgSnare * 1.25f && snareBand > 0.10f) min(1f, (snareBand - avgSnare) * 4.2f) else 0f
+        curSnare = max(curSnare * 0.82f, sHit)
+
+        avgHihat = avgHihat * 0.91f + hihatBand * 0.09f
+        val hHit = if (hihatBand > avgHihat * 1.22f && hihatBand > 0.05f) min(1f, (hihatBand - avgHihat) * 4.8f) else 0f
+        curHihat = max(curHihat * 0.78f, hHit)
+
+        val fm = FrameMetrics(
+            bVal, mVal, hVal, beatVal, rms,
+            rmsLVal, rmsRVal, holdPeakL, holdPeakR, corrVal,
+            curKick, curSnare, curHihat,
+        )
         target.metrics = fm
         publishedIdx = nextIdx
         return fm
@@ -311,5 +362,13 @@ class AudioAnalyzer {
         val high: Float,
         val beat: Float,
         val rms: Float,
+        val rmsL: Float = rms,
+        val rmsR: Float = rms,
+        val peakL: Float = rms,
+        val peakR: Float = rms,
+        val corr: Float = 0.5f,
+        val kick: Float = beat,
+        val snare: Float = 0f,
+        val hihat: Float = 0f,
     )
 }

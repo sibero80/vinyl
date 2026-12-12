@@ -65,6 +65,11 @@ class LedColorMapper(initialLedCount: Int = 60) {
             14 -> 0.66f // GLES 3.2 Compute Particle Galaxy
             15 -> 0.01f // Locomotion White Dot Tunnel (vermilion red)
             16 -> 0.08f // Locomotion Amber Radial Blocks (amber gold)
+            17 -> 0.38f // Pulse Studio Analyzer (emerald)
+            18 -> 0.56f // GLava Radial Spectrum (cyan)
+            19 -> 0.10f // GLMViz Waterfall Spectrogram (magma amber)
+            20 -> 0.35f // CRT Vector Oscilloscope (phosphor green)
+            21 -> 0.88f // Onset Rhythm World (synth magenta)
             else -> 0.85f // MilkDrop Native .milk (projectM)
         }
 

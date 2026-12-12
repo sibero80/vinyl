@@ -2,6 +2,17 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [3.2.0] - 2026-12-12
+### Added
+- **5 New Open-Source Visualizer Styles (#18–#22, 23 Total Presets):**
+  - *Pulse: Studio Analyzer* (MiniMeters / Pulse Visualizer inspired 3-pane stereo goniometer + L/R peak-hold VU + phase correlation + K/S/H onsets + 64-band dB spectrum).
+  - *GLava: Radial Spectrum* (hollow bass ring with 64 outward radial bars).
+  - *GLMViz: Waterfall Spectrogram* (60 FPS scrolling `64×128` `GL_R8` ring-buffer heatmap + live lower trace).
+  - *CRT: Vector Oscilloscope* (OscilloscopeMusic-inspired stereo XY beam with inverse-velocity dwell brightness & FBO phosphor persistence decay).
+  - *Onset: Rhythm World* (CurioCrafter / vgalizer inspired separate kick, snare, and hi-hat spectral-flux onset shader layers).
+- **AudioAnalyzer Studio Metrics:** Added stereo `rmsL`/`rmsR`, peak-hold `peakL`/`peakR`, stereo phase correlation (`corr`), and spectral-flux `kick`, `snare`, and `hihat` onset detectors.
+- **Built-In Royalty-Free Demo Track:** Added procedural 32-second 48 kHz stereo Vorbis track (`assets/demo/vinyl_demo.ogg` + `tools/generate_demo_track.py`), decoded natively in `AudioEngine` via `MediaExtractor`/`MediaCodec` for zero-hardware testing.
+
 ## [3.1.0] - 2026-12-12
 ### Added
 - **2 New Y2K Visualizers (#16–#17):** *Locomotion: White Dot Tunnel* (curved dot-matrix vertex tunnel) and *Locomotion: Amber Radial Blocks* (stepped amber ring blocks) running at **59.9 fps** on `720p HWC` (`18` total presets).

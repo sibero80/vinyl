@@ -33,6 +33,8 @@ class VisualizerRenderer(
     companion object {
         const val NUM_PARTICLES = 4096
         private const val LINE_VERTS = 128
+        private const val CRT_VERTS = 256
+        private const val HIST_ROWS = 128
         private const val MESH_COLS = 32
         private const val MESH_ROWS = 18
         private const val MESH_INDEX_COUNT = MESH_COLS * MESH_ROWS * 6
@@ -56,6 +58,11 @@ class VisualizerRenderer(
             "GLES 3.2: Compute Galaxy",
             "Locomotion: White Dot Tunnel",
             "Locomotion: Amber Radial Blocks",
+            "Pulse: Studio Analyzer",
+            "GLava: Radial Spectrum",
+            "GLMViz: Waterfall Spectrogram",
+            "CRT: Vector Oscilloscope",
+            "Onset: Rhythm World",
             "MilkDrop Native (projectM)",
         )
     }
@@ -66,6 +73,7 @@ class VisualizerRenderer(
         val uAudio: Int,
         val uPrev: Int,
         val uPalTex: Int,
+        val uSpecHist: Int,
         val uRes: Int,
         val uTime: Int,
         val uBass: Int,
@@ -73,6 +81,9 @@ class VisualizerRenderer(
         val uHigh: Int,
         val uBeat: Int,
         val uPalMix: Int,
+        val uHistRow: Int,
+        val uVuData: Int,
+        val uOnsets: Int,
         val uWarpMode: Int,
         val uWarpZoom: Int,
         val uWarpParam: Int,
@@ -83,9 +94,9 @@ class VisualizerRenderer(
     @Volatile var autoCycle = false
     @Volatile var renderQuality = 1 // 0=540p, 1=720p HWC, 2=900p Crisp, 3=1080p Native
         private set
-    @Volatile var activeFboWidth = 1600
+    @Volatile var activeFboWidth = 1280
         private set
-    @Volatile var activeFboHeight = 900
+    @Volatile var activeFboHeight = 720
         private set
     @Volatile var screenWidth = 1920
         private set
@@ -115,7 +126,7 @@ class VisualizerRenderer(
     @Volatile var supportsCompute = false
         private set
 
-    private var desiredQuality = 2
+    private var desiredQuality = 1
     private var appliedQuality = -1
     private var screenW = 1920
     private var screenH = 1080
@@ -159,10 +170,15 @@ class VisualizerRenderer(
     private var meshIbo = 0
     private lateinit var lineBuf: FloatBuffer
     private val lineArr = FloatArray(LINE_VERTS * 2)
+    private lateinit var crtLineBuf: FloatBuffer
+    private val crtLineArr = FloatArray(CRT_VERTS * 3)
     private var audioTex = 0
     private val audioByteBuf = ByteBuffer.allocateDirect(AudioAnalyzer.TEX_WIDTH * AudioAnalyzer.TEX_HEIGHT)
     private var palTex = 0
     private val palByteBuf = ByteBuffer.allocateDirect(256 * 3)
+    private var specHistTex = 0
+    private val specRowBuf = ByteBuffer.allocateDirect(64)
+    private var histRow = 0
     private var lastLutPreset = -1
     private var lastLutPalIdx = -1
 
@@ -184,6 +200,11 @@ class VisualizerRenderer(
     private var lineProg = 0
     private var lineAPos = 0
     private var lineUCol = 0
+
+    private var crtLineProg = 0
+    private var crtLineAPos = 0
+    private var crtLineABright = 0
+    private var crtLineUCol = 0
 
     // Compute particle system (GLES 3.1/3.2)
     private var computeProg = 0
@@ -293,6 +314,7 @@ class VisualizerRenderer(
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
 
         lineBuf = ByteBuffer.allocateDirect(LINE_VERTS * 2 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        crtLineBuf = ByteBuffer.allocateDirect(CRT_VERTS * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
         val glVer = GLES30.glGetString(GLES30.GL_VERSION) ?: ""
         val glRend = GLES30.glGetString(GLES30.GL_RENDERER) ?: ""
@@ -304,14 +326,15 @@ class VisualizerRenderer(
         val fmts = IntArray(1)
         GLES30.glGetIntegerv(GLES30.GL_NUM_PROGRAM_BINARY_FORMATS, fmts, 0)
         canCacheProgramBinary = (cacheDir != null && fmts[0] > 0)
-        shaderCacheDir = if (canCacheProgramBinary) File(cacheDir, "mali_shader_cache_v1").apply { mkdirs() } else null
+        shaderCacheDir = if (canCacheProgramBinary) File(cacheDir, "mali_shader_cache_v2").apply { mkdirs() } else null
         shaderCacheHits = 0
         shaderCacheTotal = 0
 
-        val texArr = IntArray(2)
-        GLES30.glGenTextures(2, texArr, 0)
+        val texArr = IntArray(3)
+        GLES30.glGenTextures(3, texArr, 0)
         audioTex = texArr[0]
         palTex = texArr[1]
+        specHistTex = texArr[2]
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, audioTex)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
@@ -335,6 +358,18 @@ class VisualizerRenderer(
         )
         lastLutPreset = -1
 
+        val zeroHist = ByteBuffer.allocateDirect(64 * HIST_ROWS)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, specHistTex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8,
+            64, HIST_ROWS, 0, GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, zeroHist
+        )
+        histRow = 0
+
         setupFbosForQuality(desiredQuality)
         setupPmFbo()
 
@@ -345,6 +380,11 @@ class VisualizerRenderer(
         lineProg = linkProgram(VS_LINE, FS_LINE)
         lineAPos = GLES30.glGetAttribLocation(lineProg, "aPos")
         lineUCol = GLES30.glGetUniformLocation(lineProg, "uColor")
+
+        crtLineProg = linkProgram(VS_CRT_LINE, FS_CRT_LINE)
+        crtLineAPos = GLES30.glGetAttribLocation(crtLineProg, "aPos")
+        crtLineABright = GLES30.glGetAttribLocation(crtLineProg, "aBright")
+        crtLineUCol = GLES30.glGetUniformLocation(crtLineProg, "uColor")
 
         // Validated on Chromecast Mali-G31: GL_EXT_shader_framebuffer_fetch compiles cleanly
         // but regresses Preset #14 at 1080p (49.3 -> 45.2 fps) vs RGB565 ping-pong, so keep disabled.
@@ -378,6 +418,7 @@ class VisualizerRenderer(
                     uAudio = GLES30.glGetUniformLocation(p, "uAudio"),
                     uPrev = GLES30.glGetUniformLocation(p, "uPrev"),
                     uPalTex = GLES30.glGetUniformLocation(p, "uPalTex"),
+                    uSpecHist = GLES30.glGetUniformLocation(p, "uSpecHist"),
                     uRes = GLES30.glGetUniformLocation(p, "uRes"),
                     uTime = GLES30.glGetUniformLocation(p, "uTime"),
                     uBass = GLES30.glGetUniformLocation(p, "uBass"),
@@ -385,6 +426,9 @@ class VisualizerRenderer(
                     uHigh = GLES30.glGetUniformLocation(p, "uHigh"),
                     uBeat = GLES30.glGetUniformLocation(p, "uBeat"),
                     uPalMix = GLES30.glGetUniformLocation(p, "uPalMix"),
+                    uHistRow = GLES30.glGetUniformLocation(p, "uHistRow"),
+                    uVuData = GLES30.glGetUniformLocation(p, "uVuData"),
+                    uOnsets = GLES30.glGetUniformLocation(p, "uOnsets"),
                     uWarpMode = GLES30.glGetUniformLocation(p, "uWarpMode"),
                     uWarpZoom = GLES30.glGetUniformLocation(p, "uWarpZoom"),
                     uWarpParam = GLES30.glGetUniformLocation(p, "uWarpParam"),
@@ -631,6 +675,21 @@ class VisualizerRenderer(
             AudioAnalyzer.TEX_WIDTH, AudioAnalyzer.TEX_HEIGHT,
             GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, audioByteBuf
         )
+
+        // Append 1 row (64 bands) to scrolling spectrogram history ring texture
+        specRowBuf.clear()
+        for (i in 0 until 64) {
+            specRowBuf.put((snap.bands64[i] * 255f).toInt().coerceIn(0, 255).toByte())
+        }
+        specRowBuf.flip()
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, specHistTex)
+        GLES30.glTexSubImage2D(
+            GLES30.GL_TEXTURE_2D, 0, 0, histRow, 64, 1,
+            GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, specRowBuf
+        )
+        histRow = (histRow + 1) and (HIST_ROWS - 1)
+
         val t1Ns = System.nanoTime()
 
         val activePreset = presetIndex.mod(PRESET_NAMES.size)
@@ -691,6 +750,7 @@ class VisualizerRenderer(
 
         GLES30.glUniform1i(locs.uAudio, 0)
         GLES30.glUniform1i(locs.uPalTex, 2)
+        if (locs.uSpecHist >= 0) GLES30.glUniform1i(locs.uSpecHist, 3)
         GLES30.glUniform2f(locs.uRes, activeFboWidth.toFloat(), activeFboHeight.toFloat())
         GLES30.glUniform1f(locs.uTime, tSec)
         GLES30.glUniform1f(locs.uBass, metrics.bass)
@@ -698,14 +758,17 @@ class VisualizerRenderer(
         GLES30.glUniform1f(locs.uHigh, metrics.high)
         GLES30.glUniform1f(locs.uBeat, metrics.beat)
         GLES30.glUniform1f(locs.uPalMix, if (pal.useOverride) 1f else 0f)
+        if (locs.uHistRow >= 0) GLES30.glUniform1f(locs.uHistRow, histRow.toFloat() / HIST_ROWS.toFloat())
+        if (locs.uVuData >= 0) GLES30.glUniform4f(locs.uVuData, metrics.rmsL, metrics.rmsR, metrics.peakL, metrics.peakR)
+        if (locs.uOnsets >= 0) GLES30.glUniform4f(locs.uOnsets, metrics.kick, metrics.snare, metrics.hihat, metrics.corr)
 
         val warpMode = when (shaderIdx) {
             0 -> 0
-            1, 6, 10, 12 -> 1
+            1, 6, 10, 12, 18, 21 -> 1
             2, 11 -> 2
             3 -> 3
             4 -> 4
-            5, 13 -> 5
+            5, 13, 20 -> 5
             7 -> 7
             8 -> 8
             15, 16 -> 15
@@ -716,6 +779,8 @@ class VisualizerRenderer(
             6 -> 0.97f
             10 -> 0.965f
             12 -> 0.96f
+            18 -> 0.988f - 0.014f * metrics.beat
+            21 -> 0.968f - 0.024f * metrics.kick
             2 -> -0.002f
             11 -> 0.008f
             9 -> 0.972f - 0.015f * metrics.beat
@@ -738,6 +803,8 @@ class VisualizerRenderer(
 
         if (activePreset == 14 && supportsCompute && particleSsbo != 0) {
             dispatchComputeGalaxy(tSec, dtSec, metrics)
+        } else if (activePreset == 20) {
+            drawCrtVectorBeam(pal, metrics, texBytes)
         }
 
         // Pass 2: Blit FBO to framebuffer 0 (glBlitFramebuffer + invalidate, auto-fallback to blitProg)
@@ -745,7 +812,7 @@ class VisualizerRenderer(
         blitFboToScreen(targetFbo, targetTex, activeFboWidth, activeFboHeight)
         val t3Ns = System.nanoTime()
 
-        if (activePreset == 5 || activePreset == 9) {
+        if (activePreset == 5 || activePreset == 9 || activePreset == 17) {
             drawLineOverlay(activePreset, pal, tSec, metrics, texBytes)
         } else if (activePreset == 14 && supportsCompute && particleSsbo != 0) {
             drawComputeParticles(pal, metrics)
@@ -823,6 +890,18 @@ class VisualizerRenderer(
                 lineArr[i * 2] = (wl * 1.15f * aspect).coerceIn(-0.95f, 0.95f)
                 lineArr[i * 2 + 1] = (wr * 1.15f).coerceIn(-0.95f, 0.95f)
             }
+        } else if (preset == 17) {
+            // Top-left CRT stereo goniometer (Mid-Side rotated 45 deg inside reticle at UV 0.255, 0.69)
+            count = 128
+            for (i in 0 until count) {
+                val xIdx = (i * (AudioAnalyzer.TEX_WIDTH - 1)) / (count - 1)
+                val wl = ((tex[AudioAnalyzer.TEX_WIDTH + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+                val wr = ((tex[AudioAnalyzer.TEX_WIDTH * 2 + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+                val side = (wl - wr) * 0.707f
+                val mid = (wl + wr) * 0.707f
+                lineArr[i * 2] = (-0.49f + side * 0.34f * aspect).coerceIn(-0.91f, -0.07f)
+                lineArr[i * 2 + 1] = (0.38f + mid * 0.34f).coerceIn(-0.08f, 0.84f)
+            }
         } else {
             count = 96
             val t0 = tSec * 0.7f
@@ -851,19 +930,77 @@ class VisualizerRenderer(
         GLES30.glEnableVertexAttribArray(lineAPos)
         GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, lineBuf)
 
-        val glowRgb = if (pal.useOverride) pal.b else if (preset == 5) floatArrayOf(0.06f, 0.92f, 0.45f) else floatArrayOf(0.35f, 0.72f, 1.0f)
-        val coreRgb = if (pal.useOverride) pal.c else if (preset == 5) floatArrayOf(0.65f, 1.0f, 0.85f) else floatArrayOf(1.0f, 0.85f, 0.98f)
+        val glowRgb = if (pal.useOverride) pal.b else if (preset == 5 || preset == 17) floatArrayOf(0.06f, 0.92f, 0.45f) else floatArrayOf(0.35f, 0.72f, 1.0f)
+        val coreRgb = if (pal.useOverride) pal.c else if (preset == 5 || preset == 17) floatArrayOf(0.65f, 1.0f, 0.85f) else floatArrayOf(1.0f, 0.85f, 0.98f)
         val pulse = 0.75f + 0.5f * metrics.beat
 
-        GLES30.glLineWidth(6.0f)
+        GLES30.glLineWidth(if (preset == 17) 4.0f else 6.0f)
         GLES30.glUniform4f(lineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.50f)
         GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, count)
 
-        GLES30.glLineWidth(2.2f)
+        GLES30.glLineWidth(if (preset == 17) 1.8f else 2.2f)
         GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.96f)
         GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, count)
 
         GLES30.glDisableVertexAttribArray(lineAPos)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun drawCrtVectorBeam(
+        pal: ColorPalette.PaletteDef,
+        metrics: AudioAnalyzer.FrameMetrics,
+        tex: ByteArray,
+    ) {
+        val aspect = activeFboHeight.toFloat() / activeFboWidth.toFloat()
+        var prevX = 0f
+        var prevY = 0f
+        for (i in 0 until CRT_VERTS) {
+            val xIdx = (i * (AudioAnalyzer.TEX_WIDTH - 1)) / (CRT_VERTS - 1)
+            val wl = ((tex[AudioAnalyzer.TEX_WIDTH + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+            val wr = ((tex[AudioAnalyzer.TEX_WIDTH * 2 + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+            val px = (wl * 1.25f * aspect).coerceIn(-0.96f, 0.96f)
+            val py = (wr * 1.25f).coerceIn(-0.96f, 0.96f)
+            val dx = px - prevX
+            val dy = py - prevY
+            val dist = kotlin.math.sqrt(dx * dx + dy * dy)
+            // Inverse beam velocity dwell brightness (slow beam burns hotter like real CRT phosphor)
+            val bright = if (i == 0) 0.5f else (0.045f / (0.022f + dist)).coerceIn(0.18f, 1.0f)
+            crtLineArr[i * 3 + 0] = px
+            crtLineArr[i * 3 + 1] = py
+            crtLineArr[i * 3 + 2] = bright
+            prevX = px
+            prevY = py
+        }
+        crtLineBuf.clear()
+        crtLineBuf.put(crtLineArr, 0, CRT_VERTS * 3)
+        crtLineBuf.position(0)
+
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
+        GLES30.glUseProgram(crtLineProg)
+
+        val stride = 3 * 4
+        crtLineBuf.position(0)
+        GLES30.glEnableVertexAttribArray(crtLineAPos)
+        GLES30.glVertexAttribPointer(crtLineAPos, 2, GLES30.GL_FLOAT, false, stride, crtLineBuf)
+        crtLineBuf.position(2)
+        GLES30.glEnableVertexAttribArray(crtLineABright)
+        GLES30.glVertexAttribPointer(crtLineABright, 1, GLES30.GL_FLOAT, false, stride, crtLineBuf)
+
+        val glowRgb = if (pal.useOverride) pal.b else floatArrayOf(0.12f, 0.98f, 0.44f)
+        val coreRgb = if (pal.useOverride) pal.c else floatArrayOf(0.84f, 1.0f, 0.90f)
+        val pulse = 0.80f + 0.45f * metrics.beat
+
+        GLES30.glLineWidth(4.2f)
+        GLES30.glUniform4f(crtLineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.65f)
+        GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, CRT_VERTS)
+
+        GLES30.glLineWidth(1.6f)
+        GLES30.glUniform4f(crtLineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.98f)
+        GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, CRT_VERTS)
+
+        GLES30.glDisableVertexAttribArray(crtLineAPos)
+        GLES30.glDisableVertexAttribArray(crtLineABright)
         GLES30.glDisable(GLES30.GL_BLEND)
     }
 
@@ -917,7 +1054,7 @@ class VisualizerRenderer(
         lastLutPalIdx = palIdx
 
         val wrapRepeat = !pal.useOverride && when (preset) {
-            2, 3, 4, 5, 11, 15, 16 -> false
+            2, 3, 4, 5, 11, 15, 16, 17, 18, 19, 20, 21 -> false
             else -> true
         }
 
@@ -999,6 +1136,72 @@ class VisualizerRenderer(
                             r = 0.95f + (1.00f - 0.95f) * u
                             g = 0.56f + (0.80f - 0.56f) * u
                             b = 0.20f + (0.44f - 0.20f) * u
+                        }
+                    }
+                    17 -> { // Pulse Studio Analyzer: emerald -> amber -> crimson
+                        if (t < 0.6f) {
+                            val u = t / 0.6f
+                            r = 0.08f + (0.98f - 0.08f) * u
+                            g = 0.92f + (0.74f - 0.92f) * u
+                            b = 0.48f + (0.14f - 0.48f) * u
+                        } else {
+                            val u = (t - 0.6f) / 0.4f
+                            r = 0.98f + (1.00f - 0.98f) * u
+                            g = 0.74f + (0.20f - 0.74f) * u
+                            b = 0.14f + (0.26f - 0.14f) * u
+                        }
+                    }
+                    18 -> { // GLava Radial Spectrum: deep cobalt -> electric cyan -> violet
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.08f + (0.06f - 0.08f) * u
+                            g = 0.32f + (0.90f - 0.32f) * u
+                            b = 0.94f + (1.00f - 0.94f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.06f + (0.86f - 0.06f) * u
+                            g = 0.90f + (0.48f - 0.90f) * u
+                            b = 1.00f
+                        }
+                    }
+                    19 -> { // GLMViz Waterfall Magma: obsidian indigo -> crimson -> amber -> white
+                        when {
+                            t < 0.35f -> {
+                                val u = t / 0.35f
+                                r = 0.03f + (0.75f - 0.03f) * u
+                                g = 0.02f + (0.10f - 0.02f) * u
+                                b = 0.12f + (0.38f - 0.12f) * u
+                            }
+                            t < 0.72f -> {
+                                val u = (t - 0.35f) / 0.37f
+                                r = 0.75f + (1.00f - 0.75f) * u
+                                g = 0.10f + (0.62f - 0.10f) * u
+                                b = 0.38f + (0.08f - 0.38f) * u
+                            }
+                            else -> {
+                                val u = (t - 0.72f) / 0.28f
+                                r = 1.00f
+                                g = 0.62f + (0.98f - 0.62f) * u
+                                b = 0.08f + (0.88f - 0.08f) * u
+                            }
+                        }
+                    }
+                    20 -> { // CRT Vector Phosphor green
+                        r = 0.04f + (0.75f - 0.04f) * t
+                        g = 0.36f + (1.00f - 0.36f) * t
+                        b = 0.14f + (0.88f - 0.14f) * t
+                    }
+                    21 -> { // Onset Rhythm World: synth magenta -> cyan -> gold
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.62f + (0.06f - 0.62f) * u
+                            g = 0.08f + (0.90f - 0.08f) * u
+                            b = 0.78f + (1.00f - 0.78f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.06f + (1.00f - 0.06f) * u
+                            g = 0.90f + (0.92f - 0.90f) * u
+                            b = 1.00f + (0.48f - 1.00f) * u
                         }
                     }
                     else -> { // HSV rainbow for GL_REPEAT LUT lookups
@@ -1244,6 +1447,26 @@ void main() {
 }
 """
 
+private const val VS_CRT_LINE = """#version 300 es
+in vec2 aPos;
+in float aBright;
+out float vBright;
+void main() {
+    vBright = aBright;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+private const val FS_CRT_LINE = """#version 300 es
+precision mediump float;
+in float vBright;
+uniform vec4 uColor;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(uColor.rgb, uColor.a * vBright);
+}
+"""
+
 private const val CS_PARTICLES = """#version 310 es
 layout(local_size_x = 64) in;
 struct Particle {
@@ -1419,6 +1642,7 @@ in mediump vec2 vFlow;
 uniform sampler2D uAudio;
 uniform sampler2D uPrev;
 uniform sampler2D uPalTex;
+uniform sampler2D uSpecHist;
 uniform vec2 uRes;
 uniform highp float uTime;
 uniform float uBass;
@@ -1426,6 +1650,9 @@ uniform float uMid;
 uniform float uHigh;
 uniform float uBeat;
 uniform float uPalMix;
+uniform float uHistRow;
+uniform vec4 uVuData;
+uniform vec4 uOnsets;
 out vec4 fragColor;
 
 float fft(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.16)).r; }
@@ -1807,6 +2034,198 @@ void main() {
     float fog = clamp((d - 5.5) / 10.5, 0.0, 1.0);
     vec3 col = mix(blackBg, blockCol, mask * (1.0 - fog * 0.68));
     col = mix(col, fogCore, fog);
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 17: Pulse Studio Analyzer (MiniMeters / Pulse Visualizer inspired 3-pane pro audio deck)
+    COMMON_HEADER + """
+void main() {
+    vec2 uv = vUv;
+    vec3 bg = vec3(0.024, 0.035, 0.062);
+    vec3 col = bg;
+    float aspect = uRes.x / uRes.y;
+
+    // Pane borders
+    float divY = smoothstep(0.004, 0.0, abs(uv.y - 0.42));
+    float divX = smoothstep(0.003, 0.0, abs(uv.x - 0.50)) * step(0.42, uv.y);
+    col += vec3(0.14, 0.22, 0.34) * (divY + divX);
+
+    if (uv.y > 0.42) {
+        if (uv.x < 0.50) {
+            // Top-Left: CRT Stereo Goniometer Reticle (centered at 0.255, 0.69)
+            vec2 g = (uv - vec2(0.255, 0.69)) * vec2(aspect, 1.0);
+            float r = length(g);
+            float ring1 = smoothstep(0.004, 0.0, abs(r - 0.20));
+            float ring2 = smoothstep(0.003, 0.0, abs(r - 0.11));
+            float diag1 = smoothstep(0.003, 0.0, abs(g.x - g.y)) * step(r, 0.20);
+            float diag2 = smoothstep(0.003, 0.0, abs(g.x + g.y)) * step(r, 0.20);
+            float crossH = smoothstep(0.0025, 0.0, abs(g.y)) * step(r, 0.20);
+            float crossV = smoothstep(0.0025, 0.0, abs(g.x)) * step(r, 0.20);
+            col += vec3(0.08, 0.26, 0.22) * (ring1 + ring2 * 0.6 + (diag1 + diag2) * 0.55 + (crossH + crossV) * 0.35);
+            col += palCol(0.32, 0.5, 0.22) * smoothstep(0.21, 0.0, r) * (0.35 + uBeat * 0.65);
+        } else {
+            // Top-Right: Stereo L / R Peak-Hold VU Meters + Correlation + K/S/H Onset Strips
+            float px = (uv.x - 0.53) / 0.43;
+            float py = (uv.y - 0.46) / 0.48;
+            if (px >= 0.0 && px <= 1.0 && py >= 0.0 && py <= 1.0) {
+                float seg = smoothstep(0.06, 0.16, fract(px * 36.0));
+                if (py > 0.72) {
+                    float lvl = clamp(uVuData.x * 1.35, 0.0, 1.0);
+                    float pk = clamp(uVuData.z * 1.35, 0.0, 1.0);
+                    float fill = step(px, lvl) * seg;
+                    float pip = step(abs(px - pk), 0.015);
+                    col += palCol(px, px, 0.12) * seg + palCol(px, px, 1.0) * (fill * 0.95 + pip);
+                } else if (py > 0.48 && py < 0.66) {
+                    float lvl = clamp(uVuData.y * 1.35, 0.0, 1.0);
+                    float pk = clamp(uVuData.w * 1.35, 0.0, 1.0);
+                    float fill = step(px, lvl) * seg;
+                    float pip = step(abs(px - pk), 0.015);
+                    col += palCol(px, px, 0.12) * seg + palCol(px, px, 1.0) * (fill * 0.95 + pip);
+                } else if (py > 0.25 && py < 0.39) {
+                    // Stereo Correlation (-1..+1 mapped to 0..1)
+                    float cNorm = clamp(uOnsets.w * 0.5 + 0.5, 0.0, 1.0);
+                    float track = step(abs(px - 0.5), 0.006);
+                    float pip = smoothstep(0.032, 0.008, abs(px - cNorm));
+                    col += vec3(0.07, 0.11, 0.18) + vec3(0.35, 0.45, 0.58) * track;
+                    col += mix(vec3(1.0, 0.25, 0.25), palCol(0.15, 0.75, 1.1), step(0.45, cNorm)) * pip;
+                } else if (py < 0.18) {
+                    // Kick / Snare / Hi-hat onset indicators
+                    float b = px < 0.32 ? uOnsets.x : (px < 0.66 ? uOnsets.y : uOnsets.z);
+                    float gap = step(0.025, fract(px * 3.0)) * step(fract(px * 3.0), 0.94);
+                    col += palCol(px, px, 0.20 + 1.05 * b) * gap;
+                }
+            }
+        }
+    } else {
+        // Bottom Wide Pane: 64-band segmented dB Spectrum Analyzer
+        float sx = (uv.x - 0.03) / 0.94;
+        float sy = (uv.y - 0.04) / 0.35;
+        if (sx >= 0.0 && sx <= 1.0 && sy >= 0.0 && sy <= 1.0) {
+            float grid = smoothstep(0.02, 0.0, abs(fract(sy * 4.0) - 0.5)) * 0.08;
+            col += vec3(0.15, 0.25, 0.36) * grid;
+            float colIdx = floor(sx * 64.0);
+            float bx = (colIdx + 0.5) / 64.0;
+            float amp = clamp(fft(bx), 0.0, 1.0);
+            float colMask = smoothstep(0.08, 0.20, fract(sx * 64.0)) * smoothstep(0.08, 0.20, 1.0 - fract(sx * 64.0));
+            float segMask = smoothstep(0.08, 0.22, fract(sy * 20.0));
+            float on = step(sy, amp) * colMask * segMask;
+            float peakCap = step(abs(sy - amp), 0.035) * colMask;
+            col += palCol(sy, sy, 0.95) * on + palCol(0.95, 0.95, 1.2) * peakCap;
+        }
+    }
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 18: GLava Radial Spectrum (hollow bass circle + 64 radial frequency bars)
+    COMMON_HEADER + """
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = length(p);
+    float ang = atan(p.y, p.x);
+    float uAng = fract(ang / 6.2831853 + 0.5);
+    float folded = abs(uAng - 0.5) * 2.0;
+
+    float barPos = uAng * 64.0;
+    float barId = floor(barPos);
+    float fx = fract(barPos);
+    float spec = fft(abs(barId / 32.0 - 1.0));
+
+    float innerR = 0.165 + 0.045 * uBass + 0.025 * uBeat;
+    float barTop = innerR + 0.025 + spec * 0.27;
+    float barGap = smoothstep(0.10, 0.22, fx) * smoothstep(0.10, 0.22, 1.0 - fx);
+    float barBody = step(innerR + 0.012, r) * smoothstep(barTop + 0.010, barTop - 0.005, r) * barGap;
+
+    float ring = smoothstep(0.014, 0.0, abs(r - innerR)) * (0.75 + 0.45 * uBeat);
+    float outerHalo = exp(-abs(r - barTop) * 18.0) * spec * 0.40;
+
+    float tBar = clamp((r - innerR) / 0.28, 0.0, 1.0);
+    vec3 barCol = palCol(0.15 + 0.78 * tBar, tBar, 0.92 + 0.30 * spec);
+    vec3 ringCol = palCol(0.55 + 0.25 * uBeat, 0.5 + 0.4 * uBeat, 1.15);
+
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.68;
+    vec3 bg = vec3(0.018, 0.024, 0.055) + ringCol * outerHalo;
+    vec3 col = bg + barCol * barBody + ringCol * ring;
+    col = max(col, prevCol * 0.85);
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 19: GLMViz Waterfall Spectrogram (64x128 ring-buffer heatmap + live trace)
+    COMMON_HEADER + """
+void main() {
+    vec2 uv = vUv;
+    vec3 col = vec3(0.016, 0.018, 0.04);
+
+    if (uv.y >= 0.20) {
+        // Waterfall sweeps downward cleanly from newest row at y=0.20 upward into history at y=1.0
+        float histSpan = (uv.y - 0.20) / 0.80;
+        float texT = fract(uHistRow - histSpan * 0.98 - (1.0 / 128.0));
+        float energy = texture(uSpecHist, vec2(uv.x, texT)).r;
+        float eCurve = clamp(energy * (1.22 - 0.22 * energy), 0.0, 1.0);
+        vec3 heat = palCol(clamp(eCurve, 0.0, 1.0), clamp(eCurve, 0.0, 1.0), 0.12 + 1.05 * eCurve);
+        // Subtle log frequency grid lines
+        float freqTick = smoothstep(0.003, 0.0, abs(fract(uv.x * 6.0) - 0.5)) * 0.08;
+        col = heat + vec3(0.14, 0.20, 0.30) * freqTick;
+    } else {
+        // Bottom 20%: real-time GLMViz live spectrum ribbon
+        float sy = uv.y / 0.19;
+        float amp = clamp(fft(uv.x), 0.0, 1.0);
+        float fill = step(sy, amp) * 0.42;
+        float line = smoothstep(0.055, 0.0, abs(sy - amp));
+        float div = smoothstep(0.006, 0.0, abs(uv.y - 0.20));
+        vec3 traceCol = palCol(0.45 + 0.5 * amp, amp, 1.0);
+        col += traceCol * (fill + line * 1.15) + vec3(0.22, 0.30, 0.44) * div;
+    }
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 20: CRT Vector Oscilloscope (OscilloscopeMusic inspired phosphor persistence + scanlines + vignette)
+    COMMON_HEADER + """
+void main() {
+    vec2 p = vUv - 0.5;
+    float scan = 0.90 + 0.10 * sin(vUv.y * uRes.y * 3.14159);
+    float vig = 1.0 - smoothstep(0.42, 0.78, length(p));
+    vec3 prev = texture(uPrev, vPrevUv).rgb * 0.84;
+    vec3 grid = vec3(0.012, 0.036, 0.024) * (0.65 + 0.35 * vig);
+    vec3 reticle = palCol(0.18, 0.18, 0.10) * smoothstep(0.0025, 0.0, min(abs(p.x), abs(p.y)));
+    vec3 col = max(prev * scan, grid + reticle) * vig;
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 21: Onset Rhythm World (CurioCrafter / vgalizer inspired kick + snare + hi-hat multi-layer shader)
+    COMMON_HEADER + """
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = length(p);
+    float ang = atan(p.y, p.x);
+
+    float kick = uOnsets.x;
+    float snare = uOnsets.y;
+    float hihat = uOnsets.z;
+
+    // Layer 1 (Kick): Perspective floor ripple + central bass core
+    float kickWave = smoothstep(0.026, 0.0, abs(fract(r * 4.5 - uTime * 0.95) - 0.5)) * (0.20 + 0.95 * kick) * smoothstep(0.95, 0.05, r);
+    float kickCore = exp(-r * (11.0 - 5.0 * kick)) * (0.35 + 0.90 * kick);
+
+    // Layer 2 (Snare): Rotating octagonal prism burst
+    float sAng = ang + uTime * 0.65;
+    float octR = 0.24 + 0.14 * snare + 0.03 * cos(sAng * 8.0);
+    float snareRing = smoothstep(0.018 + 0.015 * snare, 0.0, abs(r - octR)) * (0.25 + 1.05 * snare);
+
+    // Layer 3 (Hi-Hat): FP16-safe speckled canopy sparkles + high-frequency halo
+    vec2 cell = floor(p * 18.0 + vec2(uTime * 1.4, -uTime * 1.1));
+    vec2 h2 = fract(cell * vec2(0.1031, 0.1371));
+    h2 += dot(h2, h2.yx + 1.919);
+    float star = step(0.88 - 0.16 * hihat, fract((h2.x + h2.y) * h2.x));
+    vec2 cf = fract(p * 18.0 + vec2(uTime * 1.4, -uTime * 1.1)) - 0.5;
+    float spark = star * smoothstep(0.28, 0.02, length(cf)) * (0.15 + 1.25 * hihat) * smoothstep(0.15, 0.55, r);
+
+    vec3 kickCol = palCol(0.08, 0.18, 1.0);
+    vec3 snareCol = palCol(0.55, 0.62, 1.15);
+    vec3 hatCol = palCol(0.92, 0.95, 1.20);
+
+    vec3 prev = texture(uPrev, vPrevUv).rgb * 0.72;
+    vec3 ink = kickCol * (kickWave + kickCore) + snareCol * snareRing + hatCol * spark;
+    vec3 col = max(prev * 0.92, vec3(0.015, 0.012, 0.035)) + ink * 0.80;
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """

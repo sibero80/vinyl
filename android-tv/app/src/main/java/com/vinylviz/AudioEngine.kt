@@ -4,7 +4,13 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.util.Log
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
@@ -30,6 +36,8 @@ class AudioEngine(
         private const val DELAY_FRAMES = 16384    // ~341ms @ 48 kHz for +/-200ms A/V sync offset
     }
 
+    private val appContext = context.applicationContext
+
     @Volatile var mode = InputMode.AUTO
     @Volatile var avSyncMs = 0
         set(value) {
@@ -47,6 +55,8 @@ class AudioEngine(
         private set
     @Volatile var onControlResponse: ((String) -> Unit)? = null
     @Volatile var onPcmBlock: ((ShortArray, Int) -> Unit)? = null
+
+    @Volatile private var demoTrackPcm: ShortArray? = null
 
     val isUsbConnected: Boolean
         get() = usbTransport.isConnected
@@ -91,6 +101,7 @@ class AudioEngine(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        loadDemoTrackAsync()
         analyzer.startDspThread()
         usbTransport.start()
         udpTransport.start()
@@ -142,6 +153,135 @@ class AudioEngine(
     fun rescanUsb() {
         if (!usbTransport.isConnected) {
             usbTransport.scanAttached()
+        }
+    }
+
+    private fun loadDemoTrackAsync() {
+        Thread({
+            val decoded = decodeDemoAsset("demo/vinyl_demo.ogg")
+            if (decoded != null && decoded.size >= 4) {
+                demoTrackPcm = decoded
+                Log.i("VinylViz", "Loaded demo track: ${decoded.size / 2} frames @ ${OUT_RATE}Hz")
+            }
+        }, "VinylDemoLoader").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun decodeDemoAsset(assetPath: String): ShortArray? {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        return try {
+            val afd = appContext.assets.openFd(assetPath)
+            afd.use { extractor.setDataSource(it.fileDescriptor, it.startOffset, it.length) }
+            var audioTrack = -1
+            var trackFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("audio/")) {
+                    audioTrack = i
+                    trackFormat = fmt
+                    break
+                }
+            }
+            if (audioTrack < 0 || trackFormat == null) return null
+            extractor.selectTrack(audioTrack)
+            val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: return null
+            var outRate = trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var outCh = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+
+            codec = MediaCodec.createDecoderByType(mime).apply {
+                configure(trackFormat, null, null, 0)
+                start()
+            }
+
+            val rawOut = ByteArrayOutputStream(2 * 1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+
+            while (!outputDone && running.get()) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10000L)
+                    if (inIdx >= 0) {
+                        val ib = codec.getInputBuffer(inIdx)
+                        val sz = if (ib != null) extractor.readSampleData(ib, 0) else -1
+                        if (sz < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, sz, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, 10000L)
+                when {
+                    outIdx >= 0 -> {
+                        val ob = codec.getOutputBuffer(outIdx)
+                        if (ob != null && info.size > 0) {
+                            ob.position(info.offset)
+                            ob.limit(info.offset + info.size)
+                            val chunk = ByteArray(info.size)
+                            ob.get(chunk)
+                            rawOut.write(chunk)
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val nf = codec.outputFormat
+                        if (nf.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            outRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        }
+                        if (nf.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            outCh = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        }
+                    }
+                }
+            }
+
+            val bytes = rawOut.toByteArray()
+            val sampleCount = bytes.size / 2
+            val srcCh = outCh.coerceIn(1, 2)
+            val srcFrames = sampleCount / srcCh
+            if (srcFrames < 2) return null
+
+            val sbuf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            val decoded = ShortArray(sampleCount)
+            sbuf.get(decoded)
+
+            if (outRate == OUT_RATE && srcCh == 2) {
+                return decoded
+            }
+            val dstFrames = ((srcFrames.toLong() * OUT_RATE) / outRate.coerceAtLeast(8000)).toInt()
+            val resampled = ShortArray(dstFrames * 2)
+            val ratio = outRate.toDouble() / OUT_RATE.toDouble()
+            for (i in 0 until dstFrames) {
+                val pos = (i * ratio).coerceAtMost((srcFrames - 1).toDouble())
+                val f0 = pos.toInt()
+                val f1 = (f0 + 1).coerceAtMost(srcFrames - 1)
+                val frac = (pos - f0).toFloat()
+                val l0 = decoded[f0 * srcCh].toFloat()
+                val l1 = decoded[f1 * srcCh].toFloat()
+                val r0 = if (srcCh == 2) decoded[f0 * 2 + 1].toFloat() else l0
+                val r1 = if (srcCh == 2) decoded[f1 * 2 + 1].toFloat() else l1
+                resampled[i * 2] = (l0 + (l1 - l0) * frac).toInt().coerceIn(-32768, 32767).toShort()
+                resampled[i * 2 + 1] = (r0 + (r1 - r0) * frac).toInt().coerceIn(-32768, 32767).toShort()
+            }
+            resampled
+        } catch (t: Throwable) {
+            Log.w("VinylViz", "Demo asset decode fallback: ${t.message}")
+            null
+        } finally {
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
         }
     }
 
@@ -258,6 +398,7 @@ class AudioEngine(
         var syncW = 0
         var fracPos = 0.0
         var demoT = 0.0
+        var demoFrameIdx = 0
         var lastLogMs = System.currentTimeMillis()
         val notes = doubleArrayOf(110.0, 130.81, 164.81, 196.0, 220.0, 196.0, 164.81, 146.83)
 
@@ -405,26 +546,39 @@ class AudioEngine(
                     }
                     lastLogMs = now
                 }
+                val demo = demoTrackPcm
+                val usingDemoTrack = demo != null && demo.size >= 4
                 activeRate = OUT_RATE
                 activeSourceLabel = when (mode) {
-                    InputMode.DEMO -> "DEMO SYNTH"
+                    InputMode.DEMO -> if (usingDemoTrack) "DEMO TRACK" else "DEMO SYNTH"
                     InputMode.USB -> if (usbTransport.isConnected) "USB IDLE" else "WAIT USB -> DEMO"
                     InputMode.UDP -> "WAIT UDP -> DEMO"
-                    InputMode.AUTO -> "AUTO (DEMO SYNTH)"
+                    InputMode.AUTO -> if (usingDemoTrack) "AUTO (DEMO TRACK)" else "AUTO (DEMO SYNTH)"
                 }
-                // Lush built-in demo synth when waiting or in DEMO mode
-                val dt = 1.0 / OUT_RATE
-                for (i in 0 until blockFrames) {
-                    val beatPos = (demoT * 2.0) % 1.0
-                    val kickEnv = exp(-beatPos * 9.5)
-                    val kickFreq = 46.0 + 88.0 * exp(-beatPos * 22.0)
-                    val leadFreq = notes[(demoT * 2.0).toInt() % notes.size] * 2.0
-                    val kick = 0.45 * kickEnv * sin(2.0 * PI * kickFreq * demoT)
-                    val l = kick + 0.20 * sin(2.0 * PI * leadFreq * demoT) + 0.10 * sin(2.0 * PI * leadFreq * 1.5 * demoT)
-                    val r = kick + 0.20 * sin(2.0 * PI * leadFreq * demoT + 0.7) + 0.10 * sin(2.0 * PI * leadFreq * 1.504 * demoT)
-                    outPcm[i * 2] = (l * 24000.0).toInt().coerceIn(-32767, 32767).toShort()
-                    outPcm[i * 2 + 1] = (r * 24000.0).toInt().coerceIn(-32767, 32767).toShort()
-                    demoT += dt
+                if (usingDemoTrack) {
+                    val pcmDemo = demo!!
+                    val totalDemoFrames = pcmDemo.size / 2
+                    for (i in 0 until blockFrames) {
+                        val f = (demoFrameIdx + i) % totalDemoFrames
+                        outPcm[i * 2] = pcmDemo[f * 2]
+                        outPcm[i * 2 + 1] = pcmDemo[f * 2 + 1]
+                    }
+                    demoFrameIdx = (demoFrameIdx + blockFrames) % totalDemoFrames
+                } else {
+                    // Built-in math synth fallback while demo track finishes decoding
+                    val dt = 1.0 / OUT_RATE
+                    for (i in 0 until blockFrames) {
+                        val beatPos = (demoT * 2.0) % 1.0
+                        val kickEnv = exp(-beatPos * 9.5)
+                        val kickFreq = 46.0 + 88.0 * exp(-beatPos * 22.0)
+                        val leadFreq = notes[(demoT * 2.0).toInt() % notes.size] * 2.0
+                        val kick = 0.45 * kickEnv * sin(2.0 * PI * kickFreq * demoT)
+                        val l = kick + 0.20 * sin(2.0 * PI * leadFreq * demoT) + 0.10 * sin(2.0 * PI * leadFreq * 1.5 * demoT)
+                        val r = kick + 0.20 * sin(2.0 * PI * leadFreq * demoT + 0.7) + 0.10 * sin(2.0 * PI * leadFreq * 1.504 * demoT)
+                        outPcm[i * 2] = (l * 24000.0).toInt().coerceIn(-32767, 32767).toShort()
+                        outPcm[i * 2 + 1] = (r * 24000.0).toInt().coerceIn(-32767, 32767).toShort()
+                        demoT += dt
+                    }
                 }
             }
 

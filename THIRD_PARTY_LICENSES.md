@@ -12,3 +12,6 @@
 ## 3. Bluetooth & Embedded Linux Stack (Raspberry Pi Bridge)
 - **BlueZ + BlueALSA (`bluez-alsa-utils`):** Receives wireless A2DP stereo audio on Raspberry Pi OS and exposes an ALSA capture PCM without requiring PulseAudio or PipeWire.
 - **Linux USB FunctionFS (`g_ffs` / `libcomposite`):** Exposes custom Bulk IN/OUT USB endpoints directly to Android's `UsbManager` without requiring USB Audio Class kernel modules on the TV.
+
+## 4. Bundled Demo Audio (`android-tv/app/src/main/assets/demo/vinyl_demo.ogg`)
+- **Author & License:** 100%-original procedural audio synthesized from scratch by `tools/generate_demo_track.py` and released into the public domain / CC0-1.0 (as well as MIT under this repository).
