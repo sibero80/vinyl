@@ -134,7 +134,10 @@ class AudioAnalyzer {
     private var smoothHype = 0.35f
     private var ossWrite = 0
     private var ossFilled = 0
-    private var ossAccumSec = 0f
+    private var totalPushedFrames = 0L
+    private var lastSnapFrames = 0L
+    private var ossAccumFrames = 0L
+    private var avgOssRaw = 0f
     private var ossPeak = 0f
     private var bpmEvalAccum = 0f
     private var estBpm = 0f
@@ -296,6 +299,7 @@ class AudioAnalyzer {
                 idx = (idx + 1) and (FFT_SIZE - 1)
             }
             writeIdx = idx
+            totalPushedFrames += frameCount
         }
         synchronized(dspWakeLock) {
             hasNewPcm = true
@@ -317,7 +321,9 @@ class AudioAnalyzer {
         val tex = target.textureBytes
         val outBands = target.bands64
 
+        val curFrames: Long
         synchronized(lock) {
+            curFrames = totalPushedFrames
             val start = writeIdx
             val tail = FFT_SIZE - start
             System.arraycopy(ringL, start, workL, 0, tail)
@@ -327,6 +333,8 @@ class AudioAnalyzer {
                 System.arraycopy(ringR, 0, workR, tail, start)
             }
         }
+        val deltaFrames = if (lastSnapFrames == 0L) 0L else (curFrames - lastSnapFrames).coerceIn(0L, 4800L)
+        lastSnapFrames = curFrames
 
         // Measure raw RMS for gated slow AGC
         var rawSqSum = 0f
@@ -666,8 +674,9 @@ class AudioAnalyzer {
             }
         }
         kickFlux /= 5.0f
+        val snareRawFlux = snareFlux / 102f
         val snareBroadband = (0.35f + 1.6f * (snareActiveBins / 102f)).coerceIn(0.35f, 1.5f)
-        snareFlux = (snareFlux / 102f) * snareBroadband
+        snareFlux = snareRawFlux * snareBroadband
         hihatFlux /= 470f
 
         val fluxAlpha = 1f - exp(-dtSec / 1.6f)
@@ -698,15 +707,17 @@ class AudioAnalyzer {
         curSnare = max(curSnare * exp(-dtSec * 11.0f), sHit).let { if (it < 0.02f) 0f else it }
         curHihat = max(curHihat * exp(-dtSec * 16.0f), hHit).let { if (it < 0.02f) 0f else it }
 
-        // 50 Hz autocorrelation tempo comb-filter (65–176 BPM) + 4-beat bar clock
-        val ossStepVal = max(max(kHit, sHit * 0.95f), hHit * 0.20f)
-        ossPeak = max(ossPeak, ossStepVal)
-        ossAccumSec += dtSec
-        while (ossAccumSec >= 0.020f) {
+        // Sample-clocked 50 Hz autocorrelation tempo comb-filter (65–176 BPM) + 4-beat bar clock
+        val ossRaw = kickFlux * 1.0f + snareRawFlux * 2.5f + hihatFlux * 1.5f
+        avgOssRaw += (ossRaw - avgOssRaw) * (1f - exp(-dtSec / 0.50f))
+        val ossClean = max(0f, ossRaw - avgOssRaw)
+        ossPeak = max(ossPeak, ossClean)
+        ossAccumFrames += deltaFrames
+        while (ossAccumFrames >= 960L) {
             ossRing[ossWrite] = ossPeak
             ossWrite = (ossWrite + 1) and 255
             ossFilled = min(256, ossFilled + 1)
-            ossAccumSec -= 0.020f
+            ossAccumFrames -= 960L
             ossPeak = 0f
         }
         bpmEvalAccum += dtSec
@@ -732,11 +743,10 @@ class AudioAnalyzer {
                 for (lag in 17..46) {
                     val c1 = acCorr[lag]
                     val c2 = if (lag * 2 <= maxLag) acCorr[lag * 2] else 0f
-                    val c3 = if (lag * 3 <= maxLag) acCorr[lag * 3] else 0f
                     val c4 = if (lag * 4 <= maxLag) acCorr[lag * 4] else 0f
                     val bpmLag = 3000.0 / lag
-                    val prior = exp(-0.5 * ((bpmLag - 118.0) / 45.0).pow(2)).toFloat()
-                    val sc = (c1 + 0.65f * c2 + 0.35f * c3 + 0.55f * c4) * prior
+                    val prior = exp(-0.5 * ((bpmLag - 118.0) / 48.0).pow(2)).toFloat()
+                    val sc = (c1 + 0.70f * c2 + 0.60f * c4) * prior
                     if (sc > bestScore) {
                         bestScore = sc
                         bestLag = lag
@@ -750,7 +760,7 @@ class AudioAnalyzer {
                     val delta = if (abs(denom) > 1e-6f) (0.5f * (sL - sR) / denom).coerceIn(-0.5f, 0.5f) else 0f
                     val refinedLag = bestLag + delta
                     val candBpm = (3000f / refinedLag).coerceIn(65f, 176f)
-                    estBpm = if (estBpm <= 1f) candBpm else estBpm * 0.84f + candBpm * 0.16f
+                    estBpm = if (estBpm <= 1f) candBpm else estBpm * 0.80f + candBpm * 0.20f
                 }
             }
         }
