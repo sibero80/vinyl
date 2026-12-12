@@ -66,7 +66,7 @@ LP Turntable ──(BT A2DP @ 44.1kHz)──► Raspberry Pi Zero W / 2 W (BlueA
 ## Features & Visualizers
 
 ### 37 OpenGL ES 3.2 Visualizers & Native Classic Engines (150+ Playable Presets)
-Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): playback-head-synchronized **2048-point radix-2 FFT** (`23.4 Hz/bin` @ `10.67 ms` hops) DSP pipeline with 28 Hz turntable rumble HPF, gated AGC, pink-noise tilt, temporal-HPSS/HPS **Main Melody tracker** (pitch height, strength, note onset & 1-freq Goertzel stereo pan), peak-picked refractory-gated **Kick / Snare / Hi-Hat** stem detectors, **50 Hz autocorrelation BPM lock**, 12-note chromagram, verse/chorus hype envelope, Newtonian bar gravity, and Monstercat spatial smoothing — paired with `256×1` L1-cached palette LUT textures, `32×18` vertex warp mesh, branchless dihedral kaleidoscope folding, `64×128` spectrogram ring texture, `GL_OES_get_program_binary` shader disk cache, adaptive FBO `libprojectM` + `libavs` upscaling, async double-buffered PBO reactivity tracing (`tools/eval_reactivity.py`), and pure `MesonHwc2` `DEVICE` hardware scanout.
+Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): playback-head-synchronized **unclipped dual 2048-point Mid + Side FFT** (`23.4 Hz/bin` @ `10.67 ms` hops) DSP pipeline with 28 Hz turntable rumble HPF, pre-volume AGC tap, pink-noise tilt, **Mid-Side center-isolated Vocal & Melody tracker** (`117–1828 Hz`), HPSS **percussive-residual SuperFlux Kick / Snare / Hi-Hat** detectors, **confidence-gated autocorrelation BPM & Bar-1 Downbeat lock**, 12-note chromagram, verse/chorus hype envelope, Newtonian bar gravity, and Monstercat spatial smoothing — paired with `256×1` L1-cached palette LUT textures, `32×18` vertex warp mesh, branchless dihedral kaleidoscope folding, `64×128` spectrogram ring texture, `GL_OES_get_program_binary` shader disk cache, adaptive FBO `libprojectM` + `libavs` upscaling, async double-buffered PBO reactivity tracing (`tools/eval_reactivity.py`), and pure `MesonHwc2` `DEVICE` hardware scanout.
 
 | # | Preset | Engine / Notes |
 |---:|---|---|
@@ -192,7 +192,7 @@ Custom bridges (e.g., Raspberry Pi Pico 2 W or ESP32-S3) work plug-and-play if t
 1. **GitHub Actions CI & Prebuilt Release APKs:** Automated multi-ABI builds bundling `libprojectM-4.so` and publishing sideload-ready APKs to GitHub Releases.
 2. **One-Line Pi Installer & Prebuilt `.img.xz`:** Single-command `curl | sudo bash` installer and ready-to-flash Raspberry Pi Imager images.
 3. **Raspberry Pi Pico 2 W Firmware (`pico-vinyl-bridge/`):** TinyUSB Bulk IN/OUT (`VID 0x1209 / PID 0x5649`) + BTstack A2DP Sink + PIO WS2812B driver (~$7 BOM, ~1s boot, no SD card).
-4. **Audio-Visual Reactivity & Sync Refinement (`VisualizerRenderer.kt` / `AudioAnalyzer.kt`):** Deeper multi-genre tuning across all 37 shaders so kick, snare, bassline groove, and melody phrasing produce tighter, more structured musical structure and less high-frequency visual noise.
+4. **Further Per-Genre / Custom Audio Profile Tuning:** Optional live visual calibration profiles using `tools/eval_reactivity.py` against real Music Assistant / vinyl stems.
 
 ---
 

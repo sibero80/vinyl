@@ -2,6 +2,14 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [4.4.0] - 2026-12-12
+### Improved & Fixed
+- **Unclipped Pre-Gain Mid-Side DSP (`AudioAnalyzer.kt`):** Moved FFT analysis onto raw unclipped PCM before applying user `Gain` trim (`effGain` now scales display spectrum/waveform only), eliminating square-wave harmonic distortion and false stem triggers at high gain settings.
+- **True Stereo Mid-Side Vocal Isolation (`vocalLevel`, `vocalOnset`, 117–1828 Hz pitch):** Added a parallel stereo Side `(L-R)/2` FFT and center-isolated HPSS formant analyzer (`max(0, |Mid| - 0.90*|Side|)` across `F1`/`F2` bands), separating centered vocals (`baritone` through `soprano`) from wide panned guitars, synth pads, and instrumental basslines.
+- **Percussive-Residual SuperFlux Beat & Downbeat Tracking:** Runs Kick (`1–6`), Snare (`body + wire`), and Hi-Hat flux on HPSS percussive residuals with 3-bin SuperFlux local-max vibrato suppression plus confidence-gated BPM locking, restoring >85% Kick/Snare recall even on brickwall-mastered dense rock mixes.
+- **Native Preset Choreography & Volume-Independent Engines (`VisualizerRenderer.kt`, `AudioEngine.kt`):** Uploaded `uRhythm (beatPhase, downbeat, vocalLevel, vocalOnset)` to all 35 GLSL presets, tightened resting wash floors so beats punch cleanly, routed singing vocals organically into each preset's core geometry/glow (without the orb), and fed pre-volume AGC PCM into `AudioAnalyzer`, `libprojectM`, and `libavs`.
+- **Automated Multi-Genre DSP Gate (`AudioAnalyzerReactivityTest.kt`):** Added unit verification for gain invariance, brickwall rock beat recall, Mid-Side vocal separation, and BPM/downbeat stability.
+
 ## [4.3.0] - 2026-12-12
 ### Added & Fixed
 - **Auto-Cycle Engine Fix (`VisualizerRenderer.kt`):** Fixed an issue where `Auto-Cycle` (`Beat-Synced All` / `Fixed 20s All`) remained inside `#35 WMP: Classic Suite` instead of advancing to `#36 Winamp Native (AVS)`, `#37 MilkDrop Native (projectM)`, and wrapping back to `#1`. Multi-preset slots (`#35–#37`) now step one sub-preset and then continue cleanly across all 37 slots.

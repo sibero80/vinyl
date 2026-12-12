@@ -892,13 +892,14 @@ class MainActivity : Activity() {
         val sDot = if (m.snare > 0.25f) "●" else "○"
         val hDot = if (m.hihat > 0.25f) "●" else "○"
         val mDot = if (m.melodyOnset > 0.25f || m.melodyStrength > 0.45f) "●" else "○"
+        val vDot = if (m.vocalOnset > 0.25f || m.vocalLevel > 0.40f) "●" else "○"
         val bpmStr = if (m.bpm > 1f) "${m.bpm.roundToInt()} BPM" else "--- BPM"
         val noteStr = AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]
         val hypePct = (m.hype * 100f).roundToInt()
         val idleTag = if (m.idleLevel > 0.25f) " | IDLE" else ""
         dspMeterView.text = String.format(
-            "AGC %.2fx | %s | Key %s | Hype %d%% | K%s S%s H%s M%s%s",
-            a.agcMultiplier, bpmStr, noteStr, hypePct, kDot, sDot, hDot, mDot, idleTag
+            "AGC %.2fx | %s | Key %s | Hype %d%% | K%s S%s H%s M%s V%s%s",
+            a.agcMultiplier, bpmStr, noteStr, hypePct, kDot, sDot, hDot, mDot, vDot, idleTag
         )
     }
 
@@ -1387,7 +1388,7 @@ class MainActivity : Activity() {
         val a = engine.analyzer
         val m = a.latestSnapshot().metrics
         writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} wmpSub=${renderer.wmpSubPreset} avsSub=${avs.presetIndex} pmSub=${projectM.presetIndex} pmSkipped=${projectM.skippedFailedCount} avsLoaded=${AvsBridge.nativeLoaded} pmLoaded=${ProjectMBridge.nativeLoaded} ov=${renderer.overlayMode} cycle=${renderer.autoCycleMode} ledPat=${ledMapper.patternIndex} favs=${favoriteSet.size} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive} bufMs=${String.format("%.0f", engine.audioBufferLatencyMs)} tracing=${renderer.isTracing}")
-        writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} knee=${a.softKneeEnabled} timbre=${renderer.timbreColorEnabled} melOrb=${renderer.melodyOrbEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) rumble=${a.rumbleFilterEnabled} bpm=${String.format("%.1f", m.bpm)} key=${AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]} hype=${String.format("%.2f", m.hype)} kick=${String.format("%.2f", m.kick)} snare=${String.format("%.2f", m.snare)} hat=${String.format("%.2f", m.hihat)} melP=${String.format("%.2f", m.melodyPitch)} melS=${String.format("%.2f", m.melodyStrength)} melO=${String.format("%.2f", m.melodyOnset)} melPan=${String.format("%.2f", m.melodyPan)}")
+        writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} knee=${a.softKneeEnabled} timbre=${renderer.timbreColorEnabled} melOrb=${renderer.melodyOrbEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) rumble=${a.rumbleFilterEnabled} bpm=${String.format("%.1f", m.bpm)} key=${AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]} hype=${String.format("%.2f", m.hype)} kick=${String.format("%.2f", m.kick)} snare=${String.format("%.2f", m.snare)} hat=${String.format("%.2f", m.hihat)} melP=${String.format("%.2f", m.melodyPitch)} melS=${String.format("%.2f", m.melodyStrength)} melO=${String.format("%.2f", m.melodyOnset)} melPan=${String.format("%.2f", m.melodyPan)} vox=${String.format("%.2f", m.vocalLevel)}/${String.format("%.2f", m.vocalOnset)} db=${String.format("%.2f", m.downbeat)}")
         writer.println("${prefix}VinylVizSendspin: enabled=$sendspinEnabled listening=${sendspinStatus.listening} mdns=$sendspinMdnsOk connected=${sendspinStatus.connected} server=${sendspinStatus.serverName} paired=${sendspinStatus.paired} streaming=${sendspinStatus.streaming} offsetMs=${String.format("%.2f", sendspinStatus.clockOffsetMs)} lyrics=$lyricsEnabled udMode=${upDownMode.name} meta=${sendspinMeta.title}|${sendspinMeta.artist}")
         writer.println("${prefix}VinylVizPi: $piSummary")
         if (renderer.isBenchmarking) {

@@ -574,6 +574,7 @@ class AudioEngine(
 
         val blockFrames = 512
         val outPcm = ShortArray(blockFrames * 2)
+        val txPcm = ShortArray(blockFrames * 2)
         val delayedPcm = ShortArray(blockFrames * 2)
         val syncBuf = ShortArray(DELAY_FRAMES * 2)
         var syncW = 0
@@ -585,24 +586,39 @@ class AudioEngine(
         var lastLogMs = System.currentTimeMillis()
         val notes = doubleArrayOf(110.0, 130.81, 164.81, 196.0, 220.0, 196.0, 164.81, 146.83)
 
-        fun emitAligned(pcm: ShortArray, curDemoSec: Float, curExtSec: Float) {
-            for (i in 0 until blockFrames) {
-                val wi = (syncW + i) and (DELAY_FRAMES - 1)
-                syncBuf[wi * 2] = pcm[i * 2]
-                syncBuf[wi * 2 + 1] = pcm[i * 2 + 1]
-            }
-            val baseW = syncW
-            syncW = (syncW + blockFrames) and (DELAY_FRAMES - 1)
-
+        fun emitAligned(pcm: ShortArray, curDemoSec: Float, curExtSec: Float, outputGain: Float = 1f) {
+            val g = outputGain.coerceIn(0f, 1f)
+            val mutedZero = g <= 0.0001f
             synchronized(mirrorLock) {
                 val mw = mirrorWriteFrame
                 val mOff = (mw and (MIRROR_FRAMES - 1).toLong()).toInt()
-                System.arraycopy(pcm, 0, mirrorPcm, mOff * 2, blockFrames * 2)
+                if (mutedZero) {
+                    java.util.Arrays.fill(mirrorPcm, mOff * 2, mOff * 2 + blockFrames * 2, 0.toShort())
+                } else {
+                    System.arraycopy(pcm, 0, mirrorPcm, mOff * 2, blockFrames * 2)
+                }
                 val blkIdx = ((mw / blockFrames) and (MIRROR_BLOCKS - 1).toLong()).toInt()
                 mirrorDemoSec[blkIdx] = curDemoSec
                 mirrorExtSec[blkIdx] = curExtSec
                 mirrorWriteFrame = mw + blockFrames
             }
+
+            val writeSrc = if (g >= 0.999f) {
+                pcm
+            } else {
+                for (k in txPcm.indices) {
+                    txPcm[k] = (pcm[k] * g).toInt().coerceIn(-32767, 32767).toShort()
+                }
+                txPcm
+            }
+
+            for (i in 0 until blockFrames) {
+                val wi = (syncW + i) and (DELAY_FRAMES - 1)
+                syncBuf[wi * 2] = writeSrc[i * 2]
+                syncBuf[wi * 2 + 1] = writeSrc[i * 2 + 1]
+            }
+            val baseW = syncW
+            syncW = (syncW + blockFrames) and (DELAY_FRAMES - 1)
 
             val offMs = avSyncMs.coerceIn(-200, 200)
             if (offMs < 0) {
@@ -616,7 +632,7 @@ class AudioEngine(
                 }
                 track.write(delayedPcm, 0, delayedPcm.size)
             } else {
-                track.write(pcm, 0, pcm.size)
+                track.write(writeSrc, 0, writeSrc.size)
             }
             audioSubmittedFrames = mirrorWriteFrame
             val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
@@ -677,15 +693,13 @@ class AudioEngine(
                             sendspinFadeGain = 0f
                         } else {
                             var outIdx = 0
-                            var framesRemaining = blockFrames
                             var consumeBudget = blockFrames
                             var repeatLastFrame = false
 
                             if (diffUs in 1L until blockUs && sendspinFadeGain < 0.05f) {
                                 val padFrames = ((diffUs * OUT_RATE) / 1_000_000L).toInt().coerceIn(0, blockFrames - 1)
                                 outIdx = padFrames
-                                framesRemaining = blockFrames - padFrames
-                                consumeBudget = framesRemaining
+                                consumeBudget = blockFrames - padFrames
                             } else if (diffUs in 5_000L until blockUs) {
                                 consumeBudget = blockFrames - 1
                                 repeatLastFrame = true
@@ -696,7 +710,6 @@ class AudioEngine(
                             var lastL: Short = 0
                             var lastR: Short = 0
                             var consumed = 0
-                            val gain = sendspinGain
                             while (consumed < consumeBudget && sendspinQueue.isNotEmpty()) {
                                 val c = sendspinQueue.first()
                                 if (c.readFrame >= c.frames) {
@@ -704,9 +717,9 @@ class AudioEngine(
                                     continue
                                 }
                                 sendspinFadeGain = (sendspinFadeGain + (1f / 128f)).coerceAtMost(1f)
-                                val totalGain = sendspinFadeGain * gain
-                                val l = (c.samples[c.readFrame * 2] * totalGain).toInt().coerceIn(-32767, 32767).toShort()
-                                val r = (c.samples[c.readFrame * 2 + 1] * totalGain).toInt().coerceIn(-32767, 32767).toShort()
+                                val fade = sendspinFadeGain
+                                val l = (c.samples[c.readFrame * 2] * fade).toInt().coerceIn(-32767, 32767).toShort()
+                                val r = (c.samples[c.readFrame * 2 + 1] * fade).toInt().coerceIn(-32767, 32767).toShort()
                                 c.readFrame++
                                 consumed++
                                 if (outIdx < blockFrames) {
@@ -736,7 +749,7 @@ class AudioEngine(
                 } else {
                     -1f
                 }
-                emitAligned(outPcm, -1f, curSendspinSec)
+                emitAligned(outPcm, -1f, curSendspinSec, outputGain = sendspinGain)
 
                 if (now - lastLogMs >= 2000L) {
                     val qLen = synchronized(sendspinLock) { sendspinQueue.size }
@@ -910,6 +923,7 @@ class AudioEngine(
     private fun dspFeedLoop() {
         val blockFrames = 512
         val tapPcm = ShortArray(blockFrames * 2)
+        val normTapPcm = ShortArray(blockFrames * 2)
         var hwHead = 0L
         var prevRawHead = 0L
         var anchorHead = 0L
@@ -979,7 +993,15 @@ class AudioEngine(
                 }
 
                 analyzer.pushStereoPcm16(tapPcm, blockFrames)
-                onPcmBlock?.invoke(tapPcm, blockFrames)
+                val agc = analyzer.agcMultiplier.coerceIn(0.65f, 2.4f)
+                if (agc in 0.96f..1.04f) {
+                    onPcmBlock?.invoke(tapPcm, blockFrames)
+                } else {
+                    for (k in normTapPcm.indices) {
+                        normTapPcm[k] = (tapPcm[k] * agc).toInt().coerceIn(-32767, 32767).toShort()
+                    }
+                    onPcmBlock?.invoke(normTapPcm, blockFrames)
+                }
                 dspCursor += blockFrames
                 hops++
             }

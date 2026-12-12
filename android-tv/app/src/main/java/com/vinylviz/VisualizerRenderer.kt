@@ -149,6 +149,7 @@ class VisualizerRenderer(
         val uMood: Int,
         val uMelody: Int,
         val uMelodyOrb: Int,
+        val uRhythm: Int,
         val uWarpMode: Int,
         val uWarpZoom: Int,
         val uWarpParam: Int,
@@ -491,7 +492,7 @@ class VisualizerRenderer(
         val fmts = IntArray(1)
         GLES30.glGetIntegerv(GLES30.GL_NUM_PROGRAM_BINARY_FORMATS, fmts, 0)
         canCacheProgramBinary = (cacheDir != null && fmts[0] > 0)
-        shaderCacheDir = if (canCacheProgramBinary) File(cacheDir, "mali_shader_cache_v3").apply { mkdirs() } else null
+        shaderCacheDir = if (canCacheProgramBinary) File(cacheDir, "mali_shader_cache_v4").apply { mkdirs() } else null
         shaderCacheHits = 0
         shaderCacheTotal = 0
 
@@ -607,6 +608,7 @@ class VisualizerRenderer(
                     uMood = GLES30.glGetUniformLocation(p, "uMood"),
                     uMelody = GLES30.glGetUniformLocation(p, "uMelody"),
                     uMelodyOrb = GLES30.glGetUniformLocation(p, "uMelodyOrb"),
+                    uRhythm = GLES30.glGetUniformLocation(p, "uRhythm"),
                     uWarpMode = GLES30.glGetUniformLocation(p, "uWarpMode"),
                     uWarpZoom = GLES30.glGetUniformLocation(p, "uWarpZoom"),
                     uWarpParam = GLES30.glGetUniformLocation(p, "uWarpParam"),
@@ -966,9 +968,9 @@ class VisualizerRenderer(
         var speedMult = if (timeScale <= 0.001f) {
             1.0
         } else {
-            val energy = metrics.bass * 0.45 + metrics.mid * 0.25 + metrics.high * 0.15
-            val surge = metrics.kick * 1.45 + metrics.snare * 0.85 + metrics.melodyOnset * 0.35
-            (0.85 + timeScale * ((energy - 0.30) * 0.65 + surge * 0.95)).coerceIn(0.30, 3.2)
+            val energy = metrics.bass * 0.42 + metrics.mid * 0.25 + metrics.high * 0.12
+            val surge = metrics.kick * 1.40 + metrics.snare * 0.85 + metrics.downbeat * 0.45 + metrics.vocalLevel * 0.25
+            (0.58 + timeScale * ((energy - 0.28) * 0.55 + surge * 1.05)).coerceIn(0.32, 2.9)
         }
         speedMult *= (1.0 - 0.65 * metrics.idleLevel)
         audioTimeSec += dtSec.toDouble() * speedMult
@@ -1105,7 +1107,10 @@ class VisualizerRenderer(
                 autoCycleMode == 1 || autoCycleMode == 3
             )
             projectM.updateMelodyTouch(
-                metrics.melodyPan, metrics.melodyPitch, metrics.melodyOnset, metrics.melodyStrength
+                metrics.melodyPan,
+                metrics.melodyPitch,
+                maxOf(metrics.melodyOnset, metrics.vocalOnset),
+                maxOf(metrics.melodyStrength, metrics.vocalLevel),
             )
             val needProbe = tracePendingFile != null || isTracing || overlayMode == 5
             val needCompose = smoothMix > 0.001f || ambientDim < 0.998f || (timbreColorEnabled && !isBenchmarking)
@@ -1185,6 +1190,7 @@ class VisualizerRenderer(
         if (locs.uMood >= 0) GLES30.glUniform4f(locs.uMood, metrics.centroid, metrics.flatness, metrics.hype, metrics.chromaHue)
         if (locs.uMelody >= 0) GLES30.glUniform4f(locs.uMelody, metrics.melodyPitch, metrics.melodyStrength, metrics.melodyOnset, metrics.melodyPan)
         if (locs.uMelodyOrb >= 0) GLES30.glUniform1f(locs.uMelodyOrb, if (melodyOrbEnabled) 1f else 0f)
+        if (locs.uRhythm >= 0) GLES30.glUniform4f(locs.uRhythm, metrics.beatPhase, metrics.downbeat, metrics.vocalLevel, metrics.vocalOnset)
         if (locs.uWmpCfg >= 0) {
             val wp = WMP_SUITE_PRESETS[wmpIdx]
             GLES30.glUniform4f(locs.uWmpCfg, wp.shift.toFloat(), wp.draw.toFloat(), wp.decay, wp.seed)
@@ -1206,28 +1212,28 @@ class VisualizerRenderer(
             else -> 9
         }
         val warpZoom = when (shaderIdx) {
-            1 -> 0.994f - 0.044f * metrics.kick
-            6 -> 0.992f - 0.044f * metrics.kick
-            10 -> 0.992f - 0.046f * metrics.kick
-            12 -> 0.988f - 0.048f * metrics.kick
-            18 -> 0.995f - 0.040f * metrics.kick
-            21 -> 0.995f - 0.044f * metrics.kick
-            24 -> 0.995f - 0.036f * metrics.kick
-            26 -> 0.996f - 0.044f * metrics.kick
-            27 -> 0.996f - 0.042f * metrics.kick
-            28 -> 0.994f - 0.042f * metrics.kick
-            2 -> -0.0015f - 0.009f * metrics.kick
-            11 -> 0.004f + 0.010f * metrics.kick
-            9 -> 0.993f - 0.040f * metrics.kick
-            14 -> 0.995f - 0.036f * metrics.kick
-            32 -> 0.990f - 0.045f * metrics.kick
-            16 -> 1.25f + 0.45f * sin(tSec * 0.45f) - 0.50f * metrics.kick
+            1 -> 0.996f - 0.048f * metrics.kick
+            6 -> 0.995f - 0.048f * metrics.kick
+            10 -> 0.995f - 0.050f * metrics.kick
+            12 -> 0.991f - 0.052f * metrics.kick
+            18 -> 0.996f - 0.042f * metrics.kick
+            21 -> 0.996f - 0.046f * metrics.kick
+            24 -> 0.996f - 0.038f * metrics.kick
+            26 -> 0.997f - 0.046f * metrics.kick
+            27 -> 0.997f - 0.044f * metrics.kick
+            28 -> 0.995f - 0.046f * metrics.kick
+            2 -> -0.0015f - 0.010f * metrics.kick
+            11 -> 0.004f + 0.011f * metrics.kick
+            9 -> 0.995f - 0.044f * metrics.kick
+            14 -> 0.996f - 0.040f * metrics.kick
+            32 -> 0.993f - 0.048f * metrics.kick
+            16 -> 1.25f + 0.45f * sin(tSec * 0.45f) - 0.55f * metrics.kick
             else -> 1f
         }
         val warpParam = when (shaderIdx) {
-            9 -> 0.006f * sin(tSec * 0.5f) + 0.032f * metrics.snare
-            14 -> 0.008f * (0.4f + metrics.bass) + 0.032f * metrics.snare
-            32 -> 0.010f * sin(tSec * 0.55f) + 0.036f * metrics.snare
+            9 -> 0.005f * sin(tSec * 0.5f) + 0.034f * metrics.snare + 0.020f * metrics.downbeat
+            14 -> 0.007f * (0.3f + metrics.bass) + 0.034f * metrics.snare
+            32 -> 0.008f * sin(tSec * 0.55f) + 0.038f * metrics.snare + 0.022f * metrics.downbeat
             15 -> 0.22f * sin(tSec * 0.42f) + 0.12f * (metrics.mid - metrics.bass) + 0.09f * metrics.snare
             16 -> 0.30f * sin(tSec * 0.35f) + 0.16f * (metrics.high - metrics.bass) + 0.08f * metrics.snare
             else -> 0f
@@ -2782,11 +2788,14 @@ uniform vec4 uOnsets;
 uniform vec4 uMood;
 uniform vec4 uMelody;
 uniform float uMelodyOrb;
+uniform vec4 uRhythm;
 out vec4 fragColor;
 
 float fft(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.16)).r; }
 float waveL(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.50)).r - 0.5; }
 float waveR(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.83)).r - 0.5; }
+float vocalGlow() { return clamp(uRhythm.z * 0.95 + uRhythm.w * 0.65, 0.0, 1.5); }
+float downbeatFlash() { return uRhythm.y; }
 vec3 palCol(float hNative, float tPal, float lum) {
     float x = uPalMix > 0.5 ? clamp(tPal, 0.0, 1.0) : hNative;
     return texture(uPalTex, vec2(x, 0.5)).rgb * lum;
@@ -2809,15 +2818,16 @@ private val PRESET_SHADERS = arrayOf(
 void main() {
     vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
     float r = length(vUv - 0.5);
-    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.76;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.72;
 
     float kick = uOnsets.x;
     float snare = uOnsets.y;
-    float w = waveL(vUv.x) * (0.36 + kick * 0.52);
-    float w2 = waveR(vUv.x) * (0.36 + uMid * 0.35 + snare * 0.25);
-    float glow1 = (0.0038 / (abs(vUv.y - 0.5 - w) + 0.0022)) * (0.55 + 1.15 * kick);
-    float glow2 = (0.0036 / (abs(vUv.y - 0.5 - w2) + 0.0022)) * (0.50 + 0.90 * snare);
-    float ring = smoothstep(0.022 + 0.015 * kick, 0.0, abs(r - (0.14 + 0.20 * (1.0 - kick)))) * kick * 1.65;
+    float voc = vocalGlow();
+    float w = waveL(vUv.x) * (0.34 + kick * 0.56);
+    float w2 = waveR(vUv.x) * (0.32 + uMid * 0.35 + snare * 0.25 + voc * 0.22);
+    float glow1 = (0.0034 / (abs(vUv.y - 0.5 - w) + 0.0020)) * (0.38 + 1.25 * kick + 0.45 * downbeatFlash());
+    float glow2 = (0.0036 / (abs(vUv.y - 0.5 - w2) + 0.0020)) * (0.35 + 0.95 * snare + 0.95 * voc);
+    float ring = smoothstep(0.022 + 0.016 * kick, 0.0, abs(r - (0.14 + 0.22 * (1.0 - kick)))) * (kick + 0.55 * downbeatFlash()) * 1.55;
     float snareFlash = smoothstep(0.016, 0.0, abs(p.y)) * snare * exp(-abs(p.x) * 1.6) * 1.35;
 
     float palScale = mix(1.0, 1.15, uPalMix);
@@ -2842,17 +2852,18 @@ void main() {
 
     float kick = uOnsets.x;
     float snare = uOnsets.y;
+    float voc = vocalGlow();
     float f1 = fft(clamp(r * 0.8, 0.0, 1.0));
-    float v1 = sin(k.x * 7.0 + uTime * 1.1 + kick * 2.8) + cos(k.y * 8.0 - uTime * 0.8 + uMid * 2.5);
+    float v1 = sin(k.x * 7.0 + uTime * 1.1 + kick * 2.8) + cos(k.y * 8.0 - uTime * 0.8 + uMid * 2.2 + voc * 1.4);
     float v2 = sin((k.x + k.y) * 5.5 - uTime * 1.2 + f1 * 5.5);
     float val = 0.5 + 0.5 * sin(v1 + v2);
 
-    float lum = 0.14 + 0.52 * f1 + 1.05 * kick * kick;
-    float diamond = smoothstep(0.016, 0.0, abs(k.x + k.y * 0.6 - (0.30 + 0.12 * snare))) * snare * 1.45;
+    float lum = 0.08 + 0.42 * f1 + 1.15 * kick * kick + exp(-r * 6.5) * voc * 0.65;
+    float diamond = smoothstep(0.016, 0.0, abs(k.x + k.y * 0.6 - (0.30 + 0.12 * snare))) * (snare + 0.45 * downbeatFlash()) * 1.45;
     vec3 col = palCol(0.68 + val * 0.35 + uMood.w * 0.25 + uHigh * 0.15, val, lum * mix(1.0, 1.2, uPalMix))
              + palCol(0.45, 0.75, 1.2) * diamond
              + melodyOrb(p, palCol(fract(0.85 + uMelody.x * 0.2), clamp(0.65 + 0.35 * uMelody.x, 0.0, 1.0), 1.3));
-    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.72;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.68;
     fragColor = vec4(clamp(max(prevCol, col * 0.75) + col * 0.35, 0.0, 1.0), 1.0);
 }
 """,
@@ -2875,9 +2886,10 @@ void main() {
     float grad = clamp((vUv.y - yBase) / 0.68, 0.0, 1.0);
     vec3 barCol = palCol(grad, grad, 0.65 + 0.65 * kick);
 
-    float floorPulse = smoothstep(0.016, 0.0, abs(vUv.y - yBase)) * (0.12 + 1.35 * kick);
-    float wY = 0.78 + waveL(vUv.x) * (0.18 + 0.14 * snare);
-    float waveGlow = (0.0030 / (abs(vUv.y - wY) + 0.0018)) * (0.55 + 1.15 * snare);
+    float floorPulse = smoothstep(0.016, 0.0, abs(vUv.y - yBase)) * (0.08 + 1.45 * kick + 0.50 * downbeatFlash());
+    float voc = vocalGlow();
+    float wY = 0.78 + waveL(vUv.x) * (0.18 + 0.14 * snare + 0.12 * voc);
+    float waveGlow = (0.0032 / (abs(vUv.y - wY) + 0.0018)) * (0.35 + 1.15 * snare + 0.90 * voc);
     vec3 wCol = mix(vec3(0.25, 0.95, 1.0), palCol(vUv.x, vUv.x, 1.2), uPalMix);
     vec3 mel = melodyOrb(p, palCol(0.88, clamp(0.65 + 0.35 * uMelody.x, 0.0, 1.0), 1.3));
     vec3 col = prevCol * 0.52 + barCol * barMask * seg + barCol * floorPulse + wCol * waveGlow + mel;
@@ -2888,20 +2900,21 @@ void main() {
     COMMON_HEADER + """
 void main() {
     vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
-    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.75;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.70;
     float kick = uOnsets.x;
     float snare = uOnsets.y;
+    float voc = vocalGlow();
 
     float spec = fft(abs(vUv.x - 0.5) * 2.0);
     float colPx = floor(vUv.x * 240.0);
     float colHash = fract(sin(colPx * 0.713 + floor(uTime * 18.0) * 0.19) * 257.3);
-    float w = abs(waveL(vUv.x)) * (0.18 + 0.34 * kick);
-    float h = clamp(0.10 + spec * 0.50 + w + kick * 0.24, 0.04, 0.92);
+    float w = abs(waveL(vUv.x)) * (0.18 + 0.36 * kick);
+    float h = clamp(0.06 + spec * 0.46 + w + kick * 0.28 + voc * 0.12, 0.03, 0.92);
     float fill = smoothstep(h + 0.02, h - 0.06, vUv.y);
-    float reach = h + colHash * (0.08 + 0.30 * spec + 0.14 * snare);
+    float reach = h + colHash * (0.06 + 0.30 * spec + 0.16 * snare + 0.12 * voc);
     float feather = smoothstep(reach + 0.02, h, vUv.y) * (1.0 - fill) * (0.45 + 0.55 * colHash);
     float tongue = 0.5 + 0.5 * sin(vUv.x * 34.0 + uTime * 5.0 + sin(vUv.y * 12.0 - uTime * 7.0));
-    float heat = clamp(fill * (0.40 + 0.65 * tongue) + feather * 0.85 + kick * 0.65 * (1.0 - vUv.y), 0.0, 1.0);
+    float heat = clamp(fill * (0.28 + 0.72 * tongue) + feather * 0.85 + kick * 0.75 * (1.0 - vUv.y) + voc * 0.45 * fill, 0.0, 1.0);
 
     vec3 fireCol = palCol(heat, heat, mix(0.95, heat * 1.45, uPalMix));
     vec3 ember = palCol(0.95, 0.95, 1.35) * snare * exp(-abs(vUv.y - 0.45) * 6.0) * (0.4 + 0.6 * tongue);
@@ -2914,24 +2927,25 @@ void main() {
 void main() {
     highp vec2 uv = vUv;
     vec2 p = (uv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
-    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.75;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.68;
     float kick = uOnsets.x;
     float snare = uOnsets.y;
+    float voc = vocalGlow();
 
     float spec = fft(clamp(pow(max(uv.x, 0.001), 1.15), 0.0, 1.0));
     float colPx = floor(uv.x * 260.0);
     float colHash = fract(sin(colPx * 0.831 + uTime * 0.15) * 257.3);
-    float silH = clamp(0.12 + spec * 0.48 + 0.18 * kick, 0.05, 0.88);
-    float silFill = smoothstep(silH + 0.02, silH - 0.05, uv.y) * (0.30 + 0.50 * kick);
-    float silFeather = smoothstep(silH + colHash * (0.10 + 0.28 * spec), silH, uv.y) * (0.40 + 0.60 * colHash) * (0.35 + 0.70 * snare);
+    float silH = clamp(0.08 + spec * 0.46 + 0.22 * kick, 0.04, 0.88);
+    float silFill = smoothstep(silH + 0.02, silH - 0.05, uv.y) * (0.14 + 0.62 * kick);
+    float silFeather = smoothstep(silH + colHash * (0.08 + 0.28 * spec), silH, uv.y) * (0.35 + 0.65 * colHash) * (0.22 + 0.80 * snare);
 
-    float y0 = 0.24 + 0.10 * sin(uv.x * 5.0 + uTime * 0.9) + waveL(uv.x) * (0.14 + kick * 0.28);
-    float y1 = 0.50 + 0.12 * cos(uv.x * 7.0 - uTime * 1.1) + waveR(uv.x) * (0.14 + snare * 0.24);
+    float y0 = 0.24 + 0.10 * sin(uv.x * 5.0 + uTime * 0.9) + waveL(uv.x) * (0.14 + kick * 0.30);
+    float y1 = 0.50 + 0.12 * cos(uv.x * 7.0 - uTime * 1.1) + waveR(uv.x) * (0.14 + snare * 0.24 + voc * 0.18);
     float y2 = 0.74 + 0.08 * sin(uv.x * 9.0 + uTime * 1.4) + (fft(uv.x) - 0.3) * 0.16;
 
-    float g0 = (0.0042 / (abs(uv.y - y0) + 0.0028)) * (0.45 + 1.15 * kick);
-    float g1 = (0.0042 / (abs(uv.y - y1) + 0.0028)) * (0.45 + 1.15 * snare);
-    float g2 = (0.0032 / (abs(uv.y - y2) + 0.0028)) * (0.40 + 0.95 * uOnsets.z);
+    float g0 = (0.0038 / (abs(uv.y - y0) + 0.0026)) * (0.30 + 1.25 * kick + 0.45 * downbeatFlash());
+    float g1 = (0.0040 / (abs(uv.y - y1) + 0.0026)) * (0.30 + 1.05 * snare + 0.95 * voc);
+    float g2 = (0.0030 / (abs(uv.y - y2) + 0.0026)) * (0.25 + 1.05 * uOnsets.z);
 
     vec3 mist = palCol(0.05, 0.15, 1.05) * (g0 * 0.60 + silFill)
               + palCol(0.50, 0.55, 1.15) * (g1 * 0.60 + silFeather * 0.65)
@@ -2975,16 +2989,17 @@ void main() {
 
     float kick = uOnsets.x;
     float snare = uOnsets.y;
+    float voc = vocalGlow();
     float cell = sin(q.x * 18.0 - uTime * 2.0) * cos(q.y * 18.0 + uTime * 1.5);
     float ring = smoothstep(0.036, 0.0, abs(fract(r * 4.2 - uTime * 0.45 - kick * 0.45) - 0.5) - 0.08);
     float spec = fft(clamp(r * 1.1, 0.0, 1.0));
-    float energy = clamp((0.5 + 0.5 * cell) * (0.20 + spec * 0.90) + ring * (0.15 + 1.15 * kick), 0.0, 1.2);
-    float facet = smoothstep(0.015, 0.0, abs(q.y - (0.12 + 0.14 * snare))) * snare * 1.35;
+    float energy = clamp((0.5 + 0.5 * cell) * (0.12 + spec * 0.85) + ring * (0.10 + 1.25 * kick) + exp(-r * 6.0) * voc * 0.65, 0.0, 1.25);
+    float facet = smoothstep(0.015, 0.0, abs(q.y - (0.12 + 0.14 * snare))) * (snare + 0.45 * downbeatFlash()) * 1.35;
 
     vec3 col = palCol(r * 0.7 + (q.y / max(r, 0.01)) * 1.5 - uTime * 0.08, fract(r * 1.3 + cell * 0.3), energy * mix(1.0, 1.25, uPalMix))
              + palCol(0.55, 0.80, 1.25) * facet
              + melodyOrb(p, palCol(fract(0.85 + uMelody.x * 0.2), clamp(0.65 + 0.35 * uMelody.x, 0.0, 1.0), 1.3));
-    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.72;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.68;
     fragColor = vec4(clamp(max(prevCol * 0.88, col * 0.75) + col * 0.35, 0.0, 1.0), 1.0);
 }
 """,
@@ -3001,12 +3016,13 @@ void main() {
     ) * 0.55;
     float d = length(q);
     float f = fft(clamp(d * 0.7, 0.0, 1.0));
-    float lum = clamp(0.14 + 0.45 * (1.0 - smoothstep(0.1, 1.2, d)) + f * 0.48 + kick * 0.95, 0.0, 1.2);
-    float caustic = smoothstep(0.06, 0.0, abs(d - (0.35 + 0.25 * snare))) * snare * 1.30;
+    float voc = vocalGlow();
+    float lum = clamp(0.08 + 0.36 * (1.0 - smoothstep(0.1, 1.2, d)) + f * 0.48 + kick * 1.05 + voc * 0.55, 0.0, 1.25);
+    float caustic = smoothstep(0.06, 0.0, abs(d - (0.35 + 0.25 * snare))) * (snare + 0.50 * downbeatFlash()) * 1.30;
     vec3 col = palCol(0.55 + q.x * 0.35 + uMood.w * 0.25, clamp(d * 0.8, 0.0, 1.0), lum * mix(1.0, 1.2, uPalMix))
              + palCol(0.85, 0.85, 1.2) * caustic
              + melodyOrb(p, palCol(0.92, clamp(0.6 + 0.4 * uMelody.x, 0.0, 1.0), 1.3));
-    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.74;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.70;
     fragColor = vec4(clamp(max(prevCol * 0.86, col * 0.65) + col * 0.35, 0.0, 1.0), 1.0);
 }
 """,
@@ -3021,11 +3037,12 @@ void main() {
 
     float kick = uOnsets.x;
     float snare = uOnsets.y;
+    float voc = vocalGlow();
     float angNorm = fract(a / 6.2831853 + 0.5);
-    float waveR0 = 0.20 + waveL(angNorm) * (0.24 + 0.34 * kick);
-    float glow = (0.0045 / (abs(r - waveR0) + 0.0025)) * (0.55 + 1.15 * kick);
-    float waveGlow = (0.0028 / (abs(vUv.y - 0.5 - waveR(vUv.x) * 0.32) + 0.0022)) * (0.45 + 1.10 * snare);
-    float kickRing = smoothstep(0.016, 0.0, abs(r - (0.12 + 0.22 * (1.0 - kick)))) * kick * 1.25;
+    float waveR0 = 0.20 + waveL(angNorm) * (0.24 + 0.36 * kick);
+    float glow = (0.0042 / (abs(r - waveR0) + 0.0024)) * (0.40 + 1.25 * kick + 0.55 * downbeatFlash());
+    float waveGlow = (0.0030 / (abs(vUv.y - 0.5 - waveR(vUv.x) * (0.28 + 0.14 * voc)) + 0.0020)) * (0.35 + 1.05 * snare + 0.90 * voc);
+    float kickRing = smoothstep(0.016, 0.0, abs(r - (0.12 + 0.22 * (1.0 - kick)))) * kick * 1.30;
 
     float lum = mix(1.0, 1.15, uPalMix);
     vec3 ink = palCol(angNorm + uTime * 0.1, angNorm, lum) * (glow * 0.70 + kickRing)
@@ -3043,8 +3060,8 @@ void main() {
     float lp = length(pd);
     float kick = uOnsets.x;
     float snare = uOnsets.y;
-    float aura = smoothstep(0.45, 0.04, lp) * fft(lp) * (0.06 + 0.28 * kick);
-    float kickRing = smoothstep(0.016, 0.0, abs(lp - (0.14 + 0.22 * (1.0 - kick)))) * kick * 1.15;
+    float aura = smoothstep(0.45, 0.04, lp) * fft(lp) * (0.04 + 0.30 * kick + 0.35 * vocalGlow());
+    float kickRing = smoothstep(0.016, 0.0, abs(lp - (0.14 + 0.22 * (1.0 - kick)))) * (kick + 0.50 * downbeatFlash()) * 1.15;
     float snareCross = smoothstep(0.012, 0.0, min(abs(p.x), abs(p.y))) * smoothstep(0.45, 0.0, length(p)) * snare * 1.25;
     vec3 bg = palCol(uTime * 0.08, lp * 1.8, 1.0) * (aura + kickRing)
             + palCol(0.55, 0.8, 1.2) * snareCross
@@ -3070,12 +3087,12 @@ void main() {
     float snare = uOnsets.y;
     float petals = (s8 * cos(uTime * 1.1) + c8 * sin(uTime * 1.1)) * 0.08 * (0.4 + 1.1 * kick);
     float spec = fft(clamp(r * 0.9, 0.0, 1.0));
-    float ring1 = smoothstep(0.024, 0.0, abs(r - (0.20 + petals + spec * 0.18 + kick * 0.06))) * (0.45 + 1.10 * kick);
-    float ring2 = smoothstep(0.020, 0.0, abs(r - (0.40 - petals + waveL(fract(a / 6.283)) * 0.12))) * (0.35 + 1.15 * snare);
+    float ring1 = smoothstep(0.024, 0.0, abs(r - (0.20 + petals + spec * 0.18 + kick * 0.06))) * (0.30 + 1.20 * kick + 0.65 * vocalGlow());
+    float ring2 = smoothstep(0.020, 0.0, abs(r - (0.40 - petals + waveL(fract(a / 6.283)) * 0.12))) * (0.25 + 1.15 * snare + 0.45 * downbeatFlash());
     float cx = abs(c4 * cos(uTime * 0.7) + s4 * sin(uTime * 0.7));
     float cx2 = cx * cx;
     float cx4 = cx2 * cx2;
-    float star = (cx4 * cx4) * smoothstep(0.55, 0.05, r) * (0.18 + 1.25 * kick);
+    float star = (cx4 * cx4) * smoothstep(0.55, 0.05, r) * (0.12 + 1.30 * kick + 0.60 * vocalGlow());
 
     vec3 ink = palCol(a / 6.283 + uTime * 0.08, clamp(r * 1.4, 0.0, 1.0), mix(1.0, 1.2, uPalMix))
              * (ring1 + ring2 + star)
@@ -3099,8 +3116,8 @@ void main() {
     float rain = fract(uv.y * 12.0 + uTime * (1.0 + amp * 2.2) + sin(cx * 31.0));
     float bar = step(uv.y, 0.08 + amp * 0.82) * step(0.18, inCol) * step(inCol, 0.82);
     float cell = step(0.25, fract(uv.y * 28.0));
-    float lum = bar * cell * (0.28 + 0.55 * (1.0 - rain) + 0.95 * kick);
-    float scan = smoothstep(0.016, 0.0, abs(uv.y - (0.35 + 0.30 * uMood.z))) * snare * 1.45;
+    float lum = bar * cell * (0.20 + 0.55 * (1.0 - rain) + 1.05 * kick + 0.55 * vocalGlow() * (1.0 - abs(uv.x - 0.5)));
+    float scan = smoothstep(0.016, 0.0, abs(uv.y - (0.35 + 0.30 * uMood.z))) * (snare + 0.45 * downbeatFlash()) * 1.45;
 
     vec3 col = palCol(amp, clamp(amp + cx * 0.25, 0.0, 1.0), lum * mix(1.0, 1.25, uPalMix))
              + vec3(0.75, 1.0, 0.88) * scan
@@ -3123,11 +3140,12 @@ void main() {
     float spoke = abs(fract(u * 16.0) - 0.5);
     float line = smoothstep(0.055, 0.0, min(grid, spoke));
     float strobe = smoothstep(0.04, 0.0, grid) * snare * 1.35;
-    float mask = (line + spec * 0.65 + strobe) * smoothstep(0.01, 0.28, r);
+    float mask = (line + spec * 0.55 + strobe) * smoothstep(0.01, 0.28, r);
     vec3 tunnelCol = palCol(z * 0.08 + 0.55 + uHigh * 0.2, fract(z * 0.12), mix(1.0, 1.18, uPalMix)) * mask;
+    vec3 vocHorizon = palCol(0.88, 0.85, 1.3) * exp(-r * 6.5) * vocalGlow() * 0.85;
     vec3 mel = melodyOrb(p, palCol(0.90, clamp(0.65 + 0.35 * uMelody.x, 0.0, 1.0), 1.3));
-    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.70;
-    fragColor = vec4(clamp(prevCol * 0.45 + tunnelCol * (0.42 + 1.15 * kick) + mel, 0.0, 1.0), 1.0);
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.66;
+    fragColor = vec4(clamp(prevCol * 0.42 + tunnelCol * (0.28 + 1.25 * kick + 0.45 * downbeatFlash()) + vocHorizon + mel, 0.0, 1.0), 1.0);
 }
 """,
     // 13: Vinyl Groove Radial (Spinning LP center + Kick shockwave + Snare rim + Melody groove arc)
@@ -3212,7 +3230,7 @@ void main() {
     float shade = 0.88 + 0.07 * clamp(p.y * d, -1.0, 1.0) + 0.10 * snare;
     vec3 whiteWall = vec3(0.92, 0.94, 0.89) * shade;
     vec3 wallCol = mix(whiteWall, mix(vec3(0.95, 0.96, 0.93), palCol(0.08, 0.08, 0.45), 0.14), uPalMix);
-    vec3 dotCol = palCol(0.42 + 0.45 * kick + 0.15 * snare, 0.50 + 0.45 * rowSpec, 0.95 + 0.40 * kick);
+    vec3 dotCol = palCol(0.42 + 0.45 * kick + 0.15 * snare + 0.10 * downbeatFlash(), 0.50 + 0.45 * rowSpec, 0.90 + 0.45 * kick + 0.35 * vocalGlow());
 
     float fog = clamp((d - 6.0) / 11.0, 0.0, 1.0);
     vec3 hazeCol = mix(vec3(0.94, 0.96, 0.92), wallCol, 0.5);
@@ -3261,10 +3279,10 @@ void main() {
     float boxZ = smoothstep(gapZ - aa, gapZ + aa, fz) * smoothstep(gapZ - aa, gapZ + aa, 1.0 - fz);
     float mask = activeBlock * boxU * boxZ;
 
-    float shade = 0.48 + 0.30 * band + 0.90 * kick + 0.55 * snare;
+    float shade = 0.40 + 0.30 * band + 0.95 * kick + 0.55 * snare + 0.35 * vocalGlow();
     vec3 blockCol = palCol(0.35 + 0.50 * h + 0.20 * band, 0.45 + 0.50 * h, shade);
     vec3 blackBg = vec3(0.012, 0.010, 0.008);
-    vec3 fogCore = palCol(0.22, 0.22, 0.32 + 0.65 * kick);
+    vec3 fogCore = palCol(0.22, 0.22, 0.22 + 0.70 * kick + 0.55 * vocalGlow());
 
     float fog = clamp((d - 5.5) / 10.5, 0.0, 1.0);
     vec3 col = mix(blackBg, blockCol, mask * (1.0 - fog * 0.68));
@@ -3363,21 +3381,23 @@ void main() {
     float fx = fract(barPos);
     float spec = fft(abs(barId / 32.0 - 1.0));
 
-    float innerR = 0.155 + 0.055 * kick;
+    float innerR = 0.155 + 0.065 * kick;
     float barTop = innerR + 0.025 + spec * 0.26;
     float barGap = smoothstep(0.10, 0.22, fx) * smoothstep(0.10, 0.22, 1.0 - fx);
     float barBody = step(innerR + 0.012, r) * smoothstep(barTop + 0.010, barTop - 0.005, r) * barGap;
 
-    float ring = smoothstep(0.016, 0.0, abs(r - innerR)) * (0.35 + 1.20 * kick);
+    float voc = vocalGlow();
+    float ring = smoothstep(0.016, 0.0, abs(r - innerR)) * (0.28 + 1.25 * kick + 0.55 * downbeatFlash());
     float snareHalo = smoothstep(0.018, 0.0, abs(r - (innerR + 0.24))) * snare * 1.25;
-    float outerHalo = exp(-abs(r - barTop) * 18.0) * spec * (0.25 + 0.45 * kick);
+    float outerHalo = exp(-abs(r - barTop) * 18.0) * spec * (0.20 + 0.50 * kick);
+    float centerVocGlow = smoothstep(innerR, 0.0, r) * exp(-r * 6.0) * voc * 0.75;
 
     float tBar = clamp((r - innerR) / 0.28, 0.0, 1.0);
-    vec3 barCol = palCol(0.15 + 0.78 * tBar, tBar, 0.75 + 0.55 * kick);
+    vec3 barCol = palCol(0.15 + 0.78 * tBar, tBar, 0.65 + 0.65 * kick);
     vec3 ringCol = palCol(0.55 + 0.25 * kick, 0.5 + 0.4 * snare, 1.20);
 
-    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.68;
-    vec3 bg = vec3(0.010, 0.014, 0.032) + ringCol * (outerHalo + snareHalo);
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.65;
+    vec3 bg = vec3(0.010, 0.014, 0.032) + ringCol * (outerHalo + snareHalo + centerVocGlow);
     vec3 col = bg + barCol * barBody + ringCol * ring
              + melodyOrb(p, palCol(0.88, clamp(0.6 + 0.4 * uMelody.x, 0.0, 1.0), 1.3));
     col = max(col, prevCol * 0.78);
@@ -3477,7 +3497,7 @@ void main() {
     float snare = uOnsets.y;
     float skyGrad = smoothstep(0.08, 0.90, vUv.y);
     vec3 col = mix(vec3(0.010, 0.012, 0.028), palCol(fract(uMood.w + 0.12), 0.15, 0.16 + 0.35 * snare), skyGrad * 0.45);
-    float dusk = exp(-abs(vUv.y - 0.74) * 14.0) * (0.12 + 0.95 * kick);
+    float dusk = exp(-abs(vUv.y - 0.74) * 14.0) * (0.08 + 1.00 * kick + 0.85 * vocalGlow());
     col += palCol(uMood.w, 0.65, 0.65) * dusk;
     col += melodyOrb(p, palCol(fract(uMood.w + 0.85), clamp(0.65 + 0.35 * uMelody.x, 0.0, 1.0), 1.25));
 
@@ -3513,11 +3533,12 @@ void main() {
     float snare = uOnsets.y;
     float w1 = 0.22 * waveL(vUv.x) + 0.12 * waveR(fract(vUv.x * 1.5));
     float d1 = abs(vUv.y - 0.5 - w1);
-    float glow1 = (0.0038 / (d1 + 0.0028)) * (0.45 + 1.10 * kick);
+    float voc = vocalGlow();
+    float glow1 = (0.0038 / (d1 + 0.0026)) * (0.32 + 1.15 * kick + 0.85 * voc);
 
-    float w2 = 0.16 * sin(vUv.x * 12.566 + uTime * 2.0) * (0.35 + snare) * waveL(vUv.x);
+    float w2 = 0.16 * sin(vUv.x * 12.566 + uTime * 2.0) * (0.35 + snare + voc * 0.35) * waveL(vUv.x);
     float d2 = abs(vUv.y - 0.5 - w2);
-    float glow2 = (0.0028 / (d2 + 0.0028)) * (0.35 + 1.15 * snare);
+    float glow2 = (0.0028 / (d2 + 0.0026)) * (0.28 + 1.20 * snare + 0.50 * downbeatFlash());
 
     float flowMag = clamp(length(vFlow) * 0.75, 0.0, 1.0);
     float spec = fft(vUv.x);
@@ -3557,7 +3578,7 @@ void main() {
 
     vec3 sandCol = palCol(fract(uMood.w + 0.10), clamp(nodal * 0.8 + uMelody.x * 0.2, 0.0, 1.0), 1.0);
     vec3 rimCol = palCol(fract(uMood.w + 0.55), 0.75, 1.2);
-    vec3 ink = sandCol * nodal * grain * plateMask * (0.35 + 0.85 * snare + 0.65 * uMelody.y)
+    vec3 ink = sandCol * nodal * grain * plateMask * (0.28 + 0.85 * snare + 0.75 * vocalGlow())
              + rimCol * (rimGlow + centerPulse * 0.55)
              + melodyOrb(p, palCol(0.90, 0.85, 1.25)) * 0.75;
     vec3 col = max(prev, vec3(0.008, 0.007, 0.014)) + ink;
@@ -3592,7 +3613,7 @@ void main() {
         vec3 baseVinyl = vec3(0.032, 0.033, 0.042) + vec3(0.028, 0.030, 0.040) * grooves;
         vec3 hiCol = palCol(fract(uMood.w + 0.15), clamp(spec, 0.0, 1.0), 0.35 + 0.70 * kick);
         float melR = mix(0.16, 0.39, uMelody.x);
-        float melArc = smoothstep(0.018, 0.0, abs(r - melR)) * (0.20 + 1.20 * uMelody.y + 0.85 * uMelody.z);
+        float melArc = smoothstep(0.018, 0.0, abs(r - melR)) * (0.12 + 1.10 * vocalGlow() + 0.65 * uMelody.z);
         col = baseVinyl + hiCol * spec * (0.55 + 0.45 * grooves) + palCol(0.88, 0.9, 1.25) * melArc;
     }
 
@@ -3749,8 +3770,8 @@ void main() {
     float wob = sin(ang * 3.0 + uTime * 0.8) * 0.018 * (0.3 + uMid)
               + cos(ang * 5.0 - uTime * 1.1) * 0.012 * (0.3 + uBass);
     float memR = 0.11 + 0.07 * kick + wob;
-    float amoebaRing = smoothstep(0.014 + 0.008 * snare, 0.0, abs(r - memR)) * (0.35 + 1.25 * snare);
-    float core = exp(-r * 13.0) * (0.04 + 1.35 * kick * kick);
+    float amoebaRing = smoothstep(0.014 + 0.008 * snare, 0.0, abs(r - memR)) * (0.25 + 1.25 * snare + 0.75 * vocalGlow());
+    float core = exp(-r * 13.0) * (0.04 + 1.35 * kick * kick + 0.70 * vocalGlow());
 
     vec3 spikeCol = palCol(0.55 + 0.35 * scram, clamp(f + 0.25, 0.0, 1.0), 1.25) * spike * (0.45 + 0.90 * f);
     vec3 ringCol = palCol(0.88, 0.85, 1.3) * (amoebaRing + core + hat * exp(-abs(r - 0.42) * 36.0) * 0.9);
@@ -3783,7 +3804,7 @@ void main() {
 
     float horizonFade = smoothstep(0.46, 0.12, p.y) * smoothstep(-0.55, -0.10, p.y);
     float depthT = clamp((depth - 0.30) / 3.4, 0.0, 1.0);
-    float energy = 0.20 + fx * 1.10 + kick * 0.85 + snare * 0.55;
+    float energy = 0.16 + fx * 1.05 + kick * 0.90 + snare * 0.55 + vocalGlow() * 0.60;
     vec3 sheetCol = palCol(1.0 - depthT, 1.0 - depthT, 1.25) * dotMask * horizonFade * energy;
     vec3 mel = melodyOrb(p, palCol(0.95, clamp(0.60 + 0.40 * uMelody.x, 0.0, 1.0), 1.35));
 
@@ -3806,9 +3827,9 @@ void main() {
     float r2 = cos(p.x * 2.9 + uTime * 0.9) * (0.09 + 0.12 * uMid) + wR * 0.24 - 0.05;
     float r3 = sin(p.x * 5.2 + uTime * 1.6) * (0.05 + 0.12 * snare) + (f - 0.25) * 0.20;
 
-    float g1 = exp(-abs(p.y - r1) * 18.0) * (0.25 + 1.15 * kick + 0.85 * uMelody.y);
-    float g2 = exp(-abs(p.y - r2) * 20.0) * (0.18 + 0.95 * uMid + 0.80 * snare);
-    float g3 = exp(-abs(p.y - r3) * 26.0) * (0.14 + 1.10 * snare + 0.70 * uHigh);
+    float g1 = exp(-abs(p.y - r1) * 18.0) * (0.16 + 1.20 * kick + 1.05 * vocalGlow());
+    float g2 = exp(-abs(p.y - r2) * 20.0) * (0.14 + 0.95 * uMid + 0.85 * snare);
+    float g3 = exp(-abs(p.y - r3) * 26.0) * (0.12 + 1.15 * snare + 0.55 * downbeatFlash() + 0.65 * uHigh);
 
     vec3 col = max(prev, vec3(0.004, 0.008, 0.022));
     col += palCol(0.45, 0.45, 1.2) * g1;
@@ -3884,8 +3905,8 @@ void main() {
         float w2 = waveR(vUv.y) * (0.24 + 0.22 * snare);
         wDist = min(abs(p.y - w1), abs(p.x - w2));
     }
-    float scope = smoothstep(0.016 + 0.010 * snare, 0.0, wDist) * (0.45 + 1.15 * snare + 0.70 * kick);
-    float spark = exp(-r * (14.0 - 7.0 * kick)) * (0.04 + 1.25 * kick * kick);
+    float scope = smoothstep(0.016 + 0.010 * snare, 0.0, wDist) * (0.32 + 1.15 * snare + 0.75 * kick + 0.85 * vocalGlow());
+    float spark = exp(-r * (14.0 - 7.0 * kick)) * (0.04 + 1.25 * kick * kick + 0.55 * downbeatFlash());
     float palShift = fract(ang / 6.2831853 + r * 0.5 + uTime * 0.06);
     vec3 draw = palCol(palShift, clamp(scope + spark, 0.0, 1.0), 1.35) * (scope + spark);
     vec3 mel = melodyOrb(p, palCol(fract(0.85 + uMelody.x * 0.2), clamp(0.65 + 0.35 * uMelody.x, 0.0, 1.0), 1.3));
@@ -3906,10 +3927,11 @@ void main() {
 
     // 4 flowing GOOM tentacles spiraling radially outward from center core
     float f = fft(clamp(r * 1.4, 0.01, 0.98));
+    float voc = vocalGlow();
     float twist = sin(r * 9.0 - uTime * (1.8 + 1.2 * kick) + ang * 4.0) * 0.5 + 0.5;
-    float tendril = pow(max(twist, 0.001), 4.0) * smoothstep(0.75, 0.04, r) * (0.20 + 0.95 * f + 0.85 * kick);
+    float tendril = pow(max(twist, 0.001), 4.0) * smoothstep(0.75, 0.04, r) * (0.14 + 0.90 * f + 0.90 * kick + 0.75 * voc);
     float ringR = 0.09 + 0.22 * (1.0 - kick);
-    float shock = smoothstep(0.020 + 0.014 * kick, 0.0, abs(r - ringR)) * kick * 1.50;
+    float shock = smoothstep(0.020 + 0.014 * kick, 0.0, abs(r - ringR)) * (kick + 0.50 * downbeatFlash()) * 1.50;
     float snareArc = smoothstep(0.016, 0.0, abs(r - (0.22 + 0.10 * sin(ang * 6.0 + uTime * 2.0)))) * snare * 1.35;
 
     vec3 goomCol = palCol(0.25, clamp(tendril * 0.7, 0.0, 1.0), 1.25) * tendril
@@ -4048,7 +4070,7 @@ float wmpInject(vec2 uv) {
     float uSeed = uWmpCfg.w;
     float kick = uOnsets.x;
     float snare = uOnsets.y;
-    float energy = uBass * 0.35 + kick * 0.65 + snare * 0.45;
+    float energy = uBass * 0.30 + kick * 0.72 + snare * 0.48 + vocalGlow() * 0.42;
     float ink = 0.0;
 
     if (uDraw < 0.5) {
@@ -4134,8 +4156,7 @@ float wmpInject(vec2 uv) {
 
 void main() {
     vec2 uvShift = applyWmpShift(vUv);
-    float rawDecay = clamp(uWmpCfg.z * 0.85 - 0.03, 0.70, 0.86);
-    vec3 prev = texture(uPrev, uvShift).rgb * rawDecay;
+    vec3 prev = texture(uPrev, uvShift).rgb * clamp(uWmpCfg.z * 0.82 - 0.04, 0.66, 0.84);
 
     float ink = wmpInject(vUv) * uWmpCfg2.z;
     float uDraw = uWmpCfg.y;

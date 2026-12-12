@@ -14,6 +14,7 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 /**
  * Lock-friendly stereo PCM16 DSP analyzer producing a 512x3 R8 audio texture
@@ -54,11 +55,21 @@ class AudioAnalyzer {
 
     private val fftRe = FloatArray(FFT_SIZE)
     private val fftIm = FloatArray(FFT_SIZE)
+    private val sideRe = FloatArray(FFT_SIZE)
+    private val sideIm = FloatArray(FFT_SIZE)
     private val mags = FloatArray(SPEC_BINS)
+    private val sideMags = FloatArray(SPEC_BINS)
     private val binEma = FloatArray(SPEC_BINS)
     private val harmMags = FloatArray(SPEC_BINS)
+    private val percMags = FloatArray(SPEC_BINS)
+    private val curPercLog = FloatArray(SPEC_BINS)
+    private val prevPercLog = FloatArray(SPEC_BINS)
     private val harmCumSum = FloatArray(264)
-    private val prevBinLog = FloatArray(SPEC_BINS)
+    private val centerEma = FloatArray(SPEC_BINS)
+    private val centerHarm = FloatArray(SPEC_BINS)
+    private val centerCumSum = FloatArray(264)
+    private val centerSal = FloatArray(256)
+    private val centerHps = FloatArray(86)
     private val binPitchClass = IntArray(SPEC_BINS) { -1 }
     private val chromaRaw = FloatArray(12)
     private val chromaSmooth = FloatArray(12)
@@ -147,6 +158,8 @@ class AudioAnalyzer {
     private var ossPeak = 0f
     private var bpmEvalAccum = 0f
     private var estBpm = 0f
+    private var bpmCandBpm = 0f
+    private var bpmCandHits = 0
     private var beatPhase = 0f
     private var beatInBar = 0
     private var curDownbeat = 0f
@@ -154,6 +167,11 @@ class AudioAnalyzer {
     private var smoothMelStrength = 0f
     private var curMelOnset = 0f
     private var smoothMelPan = 0f
+    private var smoothVocalLevel = 0f
+    private var curVocalOnset = 0f
+    private var prevRawVocal = 0f
+    private var vocalRefracSec = 0f
+    private var avgVocalScore = 14.0f
     private var prevMelBin = 24f
     private var avgHps = 0.5f
     private var peakHps = 2.0f
@@ -410,12 +428,14 @@ class AudioAnalyzer {
             if (bestStart >= 0) waveStart = bestStart
         }
         for (wIdx in 0 until TEX_WIDTH) {
-            val l = (workL[waveStart + wIdx] * effGain).coerceIn(-1f, 1f)
-            val r = (workR[waveStart + wIdx] * effGain).coerceIn(-1f, 1f)
+            val l = tanh((workL[waveStart + wIdx] * effGain).toDouble()).toFloat()
+            val r = tanh((workR[waveStart + wIdx] * effGain).toDouble()).toFloat()
             tex[TEX_WIDTH + wIdx] = ((l * 0.5f + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte()
             tex[TEX_WIDTH * 2 + wIdx] = ((r * 0.5f + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte()
         }
 
+        // Unclipped pre-gain FFTs for Mid=(L+R)/2 and Side=(L-R)/2 so high user gain never distorts DSP
+        val dspScale = agcMult.coerceIn(0.35f, 3.6f)
         var sqSum = 0f
         var sqL = 0f
         var sqR = 0f
@@ -423,28 +443,40 @@ class AudioAnalyzer {
         var maxL = 0f
         var maxR = 0f
         for (i in 0 until FFT_SIZE) {
-            val l = (workL[i] * effGain).coerceIn(-1f, 1f)
-            val r = (workR[i] * effGain).coerceIn(-1f, 1f)
-            val mono = 0.5f * (l + r)
-            sqSum += mono * mono
+            val rawL = workL[i]
+            val rawR = workR[i]
+            val midSample = 0.5f * (rawL + rawR)
+            val sideSample = 0.5f * (rawL - rawR)
+            val rev = bitRev[i]
+            val h = hann[i]
+            fftRe[rev] = midSample * h
+            fftIm[rev] = 0f
+            sideRe[rev] = sideSample * h
+            sideIm[rev] = 0f
+
+            val l = (rawL * effGain).coerceIn(-1f, 1f)
+            val r = (rawR * effGain).coerceIn(-1f, 1f)
+            val mVis = 0.5f * (l + r)
+            sqSum += mVis * mVis
             sqL += l * l
             sqR += r * r
             lrDot += l * r
             maxL = max(maxL, abs(l))
             maxR = max(maxR, abs(r))
-            val rev = bitRev[i]
-            fftRe[rev] = mono * hann[i]
-            fftIm[rev] = 0f
         }
 
         val rms = sqrt(sqSum / FFT_SIZE)
         rmsLevel = rms
         fftRadix2(fftRe, fftIm)
+        fftRadix2(sideRe, sideIm)
 
         for (b in 0 until SPEC_BINS) {
             val re = fftRe[b]
             val im = fftIm[b]
-            mags[b] = sqrt(re * re + im * im)
+            mags[b] = sqrt(re * re + im * im) * dspScale
+            val sre = sideRe[b]
+            val sim = sideIm[b]
+            sideMags[b] = sqrt(sre * sre + sim * sim) * dspScale
         }
 
         // Spectral centroid (180 Hz .. 4.8 kHz normalized 0..1) and flatness (93 Hz .. 9.4 kHz)
@@ -507,29 +539,44 @@ class AudioAnalyzer {
         if (hueDiff < -0.5f) hueDiff += 1f
         smoothChromaHue = ((smoothChromaHue + hueDiff * (1f - exp(-dtSec / 0.7f)) + 1f) % 1f)
 
-        // Temporal HPSS harmonic layer + upper-voice Main Melody tracker (305-1828 Hz)
+        // Temporal HPSS harmonic + percussive separation & Mid-Side center-isolated Vocal + Melody tracker (117–1828 Hz)
         val emaA = 1f - exp(-dtSec / 0.045f)
         for (b in 0 until SPEC_BINS) {
             val m = mags[b]
             val ema = binEma[b] + (m - binEma[b]) * emaA
             binEma[b] = ema
             harmMags[b] = min(m, ema * 1.25f)
+            percMags[b] = max(0f, m - 0.80f * ema)
+
+            val cMag = max(0f, m - 0.90f * sideMags[b])
+            val cEma = centerEma[b] + (cMag - centerEma[b]) * emaA
+            centerEma[b] = cEma
+            centerHarm[b] = min(cMag, cEma * 1.22f)
         }
         harmCumSum[0] = harmMags[0]
+        centerCumSum[0] = centerHarm[0]
         for (b in 1..259) {
             harmCumSum[b] = harmCumSum[b - 1] + harmMags[b]
+            centerCumSum[b] = centerCumSum[b - 1] + centerHarm[b]
         }
-        for (b in 10..247) {
-            val env = (harmCumSum[b + 5] - harmCumSum[b - 6]) / 11f
-            salience[b] = max(0f, harmMags[b] - 1.50f * env)
+        for (b in 5..247) {
+            val bLo = (b - 6).coerceAtLeast(0)
+            val cnt = (b + 5 - bLo).toFloat()
+            val env = (harmCumSum[b + 5] - harmCumSum[bLo]) / cnt
+            salience[b] = max(0f, harmMags[b] - 1.45f * env)
+            val cEnv = (centerCumSum[b + 5] - centerCumSum[bLo]) / cnt
+            centerSal[b] = max(0f, centerHarm[b] - 1.38f * cEnv)
         }
         var bestBin = 24
         var bestWeighted = -1f
         var bestRawHps = 0f
-        for (f in 13..78) {
-            val hps = salience[f] + 0.55f * salience[f * 2] + 0.30f * salience[f * 3]
+        var bestVocBin = 14
+        var bestVocWeighted = -1f
+        var bestVocHps = 0f
+        for (f in 5..78) {
+            val hps = salience[f] + 0.58f * salience[f * 2] + 0.34f * salience[f * 3]
             hpsScores[f] = hps
-            val freqBias = 1f + 0.45f * ((f - 13f) / 60f)
+            val freqBias = if (f >= 13) 1f + 0.45f * ((f - 13f) / 60f) else 0.72f
             val cont = if (abs(f - prevMelBin) <= 3f) 1.18f else 1f
             val weighted = hps * freqBias * cont
             if (weighted > bestWeighted) {
@@ -537,22 +584,73 @@ class AudioAnalyzer {
                 bestBin = f
                 bestRawHps = hps
             }
+
+            // Vocal range 117..960 Hz (f=5..41) focuses on lead chest/head fundamentals + F1/F2 harmonics
+            val vHps = centerSal[f] + 0.72f * centerSal[f * 2] + 0.50f * centerSal[f * 3]
+            centerHps[f] = vHps
+            val vocBandWeight = when {
+                f in 6..28 -> 1.15f
+                f in 29..42 -> 0.95f
+                else -> 0.45f
+            }
+            val vWeighted = vHps * vocBandWeight * cont
+            if (vWeighted > bestVocWeighted) {
+                bestVocWeighted = vWeighted
+                bestVocBin = f
+                bestVocHps = vHps
+            }
         }
         avgHps += (bestRawHps - avgHps) * (1f - exp(-dtSec / 2.2f))
         peakHps = max(peakHps * exp(-dtSec / 6.0f), bestRawHps)
-        val melDelta = if (bestBin in 14..77) {
-            val lH = hpsScores[bestBin - 1]
-            val cH = hpsScores[bestBin]
-            val rH = hpsScores[bestBin + 1]
+
+        // Stereo Mid-Side vocal formant energy check (F1 250-900Hz + F2 900-2800Hz)
+        var midVocE = 0f
+        var sideVocE = 0f
+        var f1CenterE = 0f
+        var f2CenterE = 0f
+        var f2SalSum = 0f
+        for (b in 10..120) {
+            midVocE += mags[b]
+            sideVocE += sideMags[b]
+            val cH = centerHarm[b]
+            if (b <= 38) f1CenterE += cH else f2CenterE += cH
+            if (b >= 36) f2SalSum += centerSal[b]
+        }
+        val centerDom = (max(0f, midVocE - 0.75f * sideVocE) / (midVocE + 0.5f * sideVocE + 1e-4f)).coerceIn(0f, 1f)
+        val hasFormants = f2SalSum > 7.5f && f2CenterE > 0.16f * f1CenterE && f1CenterE > 25.0f
+        val vocRawScore = if (rawRms > 0.012f && hasFormants && bestVocHps > 12.0f) {
+            (0.45f * bestVocHps + 0.55f * f2SalSum) * (0.25f + 0.75f * centerDom)
+        } else 0f
+        avgVocalScore += (vocRawScore - avgVocalScore) * (1f - exp(-dtSec / 2.5f))
+        val rawVocal = if (vocRawScore > 6.0f) {
+            ((vocRawScore / (max(14.0f, avgVocalScore) + 8.0f)) * 0.85f).coerceIn(0f, 1f)
+        } else 0f
+        val vAlpha = if (rawVocal > smoothVocalLevel) 1f - exp(-dtSec / 0.045f) else 1f - exp(-dtSec / 0.22f)
+        smoothVocalLevel += (rawVocal - smoothVocalLevel) * vAlpha
+        vocalRefracSec = max(0f, vocalRefracSec - dtSec)
+        val vHit = if (vocalRefracSec <= 0f && rawVocal > 0.30f && (rawVocal - prevRawVocal) > 0.16f) {
+            vocalRefracSec = 0.14f
+            (0.55f + 0.45f * rawVocal).coerceIn(0f, 1f)
+        } else 0f
+        prevRawVocal = rawVocal
+        curVocalOnset = max(curVocalOnset * exp(-dtSec * 10.0f), vHit).let { if (it < 0.02f) 0f else it }
+
+        val activeMelBin = if (rawVocal > 0.30f) bestVocBin else bestBin
+        val melDelta = if (activeMelBin in 6..77) {
+            val scores = if (rawVocal > 0.30f) centerHps else hpsScores
+            val lH = scores[activeMelBin - 1]
+            val cH = scores[activeMelBin]
+            val rH = scores[activeMelBin + 1]
             val den = lH - 2f * cH + rH
             if (abs(den) > 1e-5f) (0.5f * (lH - rH) / den).coerceIn(-0.5f, 0.5f) else 0f
         } else 0f
-        val refinedMelBin = bestBin + melDelta
-        val melHz = (refinedMelBin * (SAMPLE_RATE / FFT_SIZE)).coerceIn(180f, 1950f)
-        val rawMelPitch = (ln(melHz.coerceIn(240f, 1600f) / 240f) / ln(1600f / 240f)).coerceIn(0f, 1f)
-        val rawMelStr = if (bestRawHps > 3.2f && bestRawHps > 0.24f * peakHps && rawRms > 0.012f) {
+        val refinedMelBin = activeMelBin + melDelta
+        val melHz = (refinedMelBin * (SAMPLE_RATE / FFT_SIZE)).coerceIn(115f, 1950f)
+        val rawMelPitch = (ln(melHz.coerceIn(120f, 1400f) / 120f) / ln(1400f / 120f)).coerceIn(0f, 1f)
+        val rawMelStrBase = if (bestRawHps > 3.2f && bestRawHps > 0.24f * peakHps && rawRms > 0.012f) {
             ((bestRawHps / (avgHps + 3.0f)) * 0.68f).coerceIn(0f, 1f)
         } else 0f
+        val rawMelStr = max(rawMelStrBase, smoothVocalLevel)
 
         melRefracSec = max(0f, melRefracSec - dtSec)
         var mHit = 0f
@@ -597,7 +695,8 @@ class AudioAnalyzer {
         }
 
         // Map 1024 linear FFT bins -> 512 log-spaced columns with pink-noise tilt, dB floor, and Newtonian gravity
-        val invNorm = 1f / (FFT_SIZE * 0.25f)
+        val dispGain = (effGain / dspScale).coerceIn(0.1f, 8.0f)
+        val invNorm = dispGain / (FFT_SIZE * 0.25f)
         val floorDb = noiseFloorDb.coerceIn(-70f, -35f)
         val ceilDb = -6f
         val invDbRange = 1f / max(15f, ceilDb - floorDb)
@@ -687,44 +786,48 @@ class AudioAnalyzer {
         mid = mVal
         high = hVal
 
-        // Peak-picked, refractory-gated per-bin spectral flux stem detectors
+        // Peak-picked, refractory-gated SuperFlux on HPSS percussive residual
+        for (b in 0 until SPEC_BINS) {
+            curPercLog[b] = ln(1f + percMags[b] * 0.28f)
+        }
         var kickFluxSum = 0f
         var sBodySum = 0f
         var sWireSum = 0f
         var sWireActive = 0
         var hiOnlySum = 0f
         var hihatFlux = 0f
-        for (b in 1 until SPEC_BINS) {
-            val curLog = ln(1f + mags[b] * 0.15f)
-            val df = max(0f, curLog - prevBinLog[b])
-            prevBinLog[b] = curLog
+        for (b in 1 until SPEC_BINS - 1) {
+            val prevMax = max(prevPercLog[b - 1], max(prevPercLog[b], prevPercLog[b + 1]))
+            val df = max(0f, curPercLog[b] - prevMax)
             when (b) {
                 1 -> kickFluxSum += 0.6f * df
                 2 -> kickFluxSum += 1.4f * df
-                3 -> kickFluxSum += 1.2f * df
-                4 -> kickFluxSum += 0.8f * df
-                5 -> kickFluxSum += 0.3f * df
+                3 -> kickFluxSum += 1.3f * df
+                4 -> kickFluxSum += 0.9f * df
+                5 -> kickFluxSum += 0.5f * df
+                6 -> kickFluxSum += 0.25f * df
             }
-            if (b in 7..16) sBodySum += df
-            if (b in 80..255) {
+            if (b in 6..18) sBodySum += df
+            if (b in 65..260) {
                 sWireSum += df
-                if (df > 0.03f) sWireActive++
+                if (df > 0.025f) sWireActive++
             }
             if (b in 280..679) hiOnlySum += df
             if (b in 213..682) hihatFlux += df
         }
-        val kickFlux = kickFluxSum / 4.3f
-        val sBody = sBodySum / 10f
-        val sWireMean = sWireSum / 176f
-        val sWireFrac = sWireActive / 176f
+        System.arraycopy(curPercLog, 0, prevPercLog, 0, SPEC_BINS)
+        val kickFlux = kickFluxSum / 4.95f
+        val sBody = sBodySum / 13f
+        val sWireMean = sWireSum / 196f
+        val sWireFrac = sWireActive / 196f
         val hiOnly = hiOnlySum / 400f
-        val snareFlux = if (sWireFrac > 0.48f && sWireMean > 0.55f * hiOnly) {
+        val snareFlux = if (sWireFrac > 0.22f && sWireMean > 0.40f * hiOnly) {
             sqrt(max(0f, sBody * sWireMean)) * (sWireFrac * 2.5f)
         } else 0f
         hihatFlux /= 470f
 
-        val fluxAlpha = 1f - exp(-dtSec / 1.4f)
-        val pkDec = exp(-dtSec / 2.8f)
+        val fluxAlpha = 1f - exp(-dtSec / 1.0f)
+        val pkDec = exp(-dtSec / 1.8f)
         avgKickFlux += (kickFlux - avgKickFlux) * fluxAlpha
         peakKickFlux = max(peakKickFlux * pkDec, kickFlux)
         avgSnareFlux += (snareFlux - avgSnareFlux) * fluxAlpha
@@ -736,24 +839,24 @@ class AudioAnalyzer {
 
         val sens = onsetSensitivity.coerceIn(0.4f, 2.0f)
         val sensSqrt = sqrt(sens)
-        val kGate = (2.25f / sens).coerceIn(1.35f, 3.6f)
-        val kRatio = prevKickFlux / (avgKickFlux + 0.025f)
+        val kGate = (1.75f / sens).coerceIn(1.20f, 3.0f)
+        val kRatio = prevKickFlux / (avgKickFlux + 0.018f)
         val kIsPeak = (prevKickFlux >= prev2KickFlux) && (prevKickFlux > kickFlux)
         val kHit = if (kickRefracSec <= 0f && kIsPeak && kRatio > kGate &&
-            prevKickFlux > (0.080f / sens) && prevKickFlux > (0.44f / sensSqrt) * peakKickFlux
+            prevKickFlux > (0.045f / sens) && prevKickFlux > (0.28f / sensSqrt) * peakKickFlux
         ) {
-            kickRefracSec = 0.20f
-            (0.55f + (kRatio - kGate) * 0.35f * sens).coerceIn(0f, 1f)
+            kickRefracSec = 0.18f
+            (0.55f + (kRatio - kGate) * 0.38f * sens).coerceIn(0f, 1f)
         } else 0f
 
-        val sGate = (2.40f / sens).coerceIn(1.40f, 3.8f)
-        val sRatio = prevSnareFlux / (avgSnareFlux + 0.008f)
+        val sGate = (1.85f / sens).coerceIn(1.25f, 3.2f)
+        val sRatio = prevSnareFlux / (avgSnareFlux + 0.007f)
         val sIsPeak = (prevSnareFlux >= prev2SnareFlux) && (prevSnareFlux > snareFlux)
         val sHit = if (snareRefracSec <= 0f && sIsPeak && sRatio > sGate &&
-            prevSnareFlux > (0.025f / sens) && prevSnareFlux > (0.55f / sensSqrt) * peakSnareFlux
+            prevSnareFlux > (0.015f / sens) && prevSnareFlux > (0.34f / sensSqrt) * peakSnareFlux
         ) {
-            snareRefracSec = 0.24f
-            (0.55f + (sRatio - sGate) * 0.35f * sens).coerceIn(0f, 1f)
+            snareRefracSec = 0.20f
+            (0.55f + (sRatio - sGate) * 0.38f * sens).coerceIn(0f, 1f)
         } else 0f
 
         prev2KickFlux = prevKickFlux
@@ -761,9 +864,9 @@ class AudioAnalyzer {
         prev2SnareFlux = prevSnareFlux
         prevSnareFlux = snareFlux
 
-        val hRatio = hihatFlux / (avgHihatFlux + 0.005f)
-        val hGate = (1.60f / sens).coerceIn(1.12f, 3.0f)
-        val hHit = if (hRatio > hGate && hihatFlux > 0.006f / sens) {
+        val hRatio = hihatFlux / (avgHihatFlux + 0.004f)
+        val hGate = (1.50f / sens).coerceIn(1.10f, 2.8f)
+        val hHit = if (hRatio > hGate && hihatFlux > 0.005f / sens) {
             ((hRatio - hGate) * 0.48f * sens).coerceIn(0f, 1f)
         } else 0f
 
@@ -804,6 +907,7 @@ class AudioAnalyzer {
                 }
                 var bestLag = 25
                 var bestScore = -1f
+                var scoreSum = 0f
                 for (lag in 17..46) {
                     val c1 = acCorr[lag]
                     val c2 = if (lag * 2 <= maxLag) acCorr[lag * 2] else 0f
@@ -812,12 +916,14 @@ class AudioAnalyzer {
                     val bpmLag = 3000.0 / lag
                     val prior = exp(-0.5 * ((bpmLag - 118.0) / 48.0).pow(2)).toFloat()
                     val sc = (c1 + 0.75f * c2 + 0.35f * c3 + 0.65f * c4) * prior
+                    scoreSum += sc
                     if (sc > bestScore) {
                         bestScore = sc
                         bestLag = lag
                     }
                 }
-                if (bestScore > 1e-5f) {
+                val meanScore = scoreSum / 30f
+                if (bestScore > 1e-5f && bestScore > 1.35f * meanScore) {
                     val sL = acCorr[(bestLag - 1).coerceAtLeast(16)]
                     val sC = acCorr[bestLag]
                     val sR = acCorr[(bestLag + 1).coerceAtMost(maxLag)]
@@ -825,12 +931,29 @@ class AudioAnalyzer {
                     val delta = if (abs(denom) > 1e-6f) (0.5f * (sL - sR) / denom).coerceIn(-0.5f, 0.5f) else 0f
                     val refinedLag = bestLag + delta
                     val candBpm = (3000f / refinedLag).coerceIn(65f, 176f)
-                    estBpm = if (estBpm <= 1f) candBpm else estBpm * 0.80f + candBpm * 0.20f
+                    if (estBpm <= 1f) {
+                        estBpm = candBpm
+                        bpmCandHits = 0
+                    } else if (abs(candBpm - estBpm) / estBpm <= 0.10f) {
+                        estBpm = estBpm * 0.90f + candBpm * 0.10f
+                        bpmCandHits = 0
+                    } else if (bpmCandHits == 0 || abs(candBpm - bpmCandBpm) / bpmCandBpm > 0.08f) {
+                        bpmCandBpm = candBpm
+                        bpmCandHits = 1
+                    } else {
+                        bpmCandBpm = bpmCandBpm * 0.6f + candBpm * 0.4f
+                        bpmCandHits++
+                        if (bpmCandHits >= 3) {
+                            estBpm = bpmCandBpm
+                            bpmCandHits = 0
+                        }
+                    }
                 }
             }
         }
         if (curIdleLevel > 0.5f) {
             estBpm = 0f
+            bpmCandHits = 0
             ossFilled = 0
             beatInBar = 0
             curDownbeat = 0f
@@ -879,6 +1002,7 @@ class AudioAnalyzer {
             smoothCentroid, smoothFlatness, curIdleLevel, estBpm, beatPhase,
             smoothHype, smoothChromaHue, domPitch,
             smoothMelPitch, smoothMelStrength, curMelOnset, smoothMelPan, curDownbeat,
+            smoothVocalLevel, curVocalOnset,
         )
         target.metrics = fm
         publishedIdx = nextIdx
@@ -950,5 +1074,7 @@ class AudioAnalyzer {
         val melodyOnset: Float = 0f,
         val melodyPan: Float = 0f,
         val downbeat: Float = 0f,
+        val vocalLevel: Float = 0f,
+        val vocalOnset: Float = 0f,
     )
 }
