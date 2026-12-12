@@ -66,7 +66,7 @@ LP Turntable ──(BT A2DP @ 44.1kHz)──► Raspberry Pi Zero W / 2 W (BlueA
 ## Features & Visualizers
 
 ### 23 Hardware-Accelerated OpenGL ES 3.2 Presets
-Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): off-thread radix-2 FFT + log-bin LUT DSP, `256×1` L1-cached palette LUT textures, `32×18` vertex warp mesh, branchless dihedral kaleidoscope folding, `64×128` spectrogram ring texture, `GL_OES_get_program_binary` shader disk cache, adaptive FBO `projectM` upscaling, and pure `MesonHwc2` `DEVICE` hardware scanout.
+Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): off-thread **2048-point radix-2 FFT** (`23.4 Hz/bin`) DSP pipeline with gated AGC, pink-noise tilt, half-wave rectified spectral flux, Newtonian bar gravity, and Monstercat spatial smoothing, paired with `256×1` L1-cached palette LUT textures, `32×18` vertex warp mesh, branchless dihedral kaleidoscope folding, `64×128` spectrogram ring texture, `GL_OES_get_program_binary` shader disk cache, adaptive FBO `projectM` upscaling, and pure `MesonHwc2` `DEVICE` hardware scanout.
 
 | # | Preset | Chromecast `720p HWC` FPS |
 |---:|---|---:|
@@ -97,6 +97,7 @@ Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): off-thread r
 *\*Preset #23 activates automatically when `libprojectM-4.so` is compiled via `./scripts/build-projectm-android.sh`.*
 
 ### Smart Playback & TV-Remote Control
+- **Audio Reactivity & DSP Tuning Sub-Menu:** Switch live between 4 curated DSP profiles (**Balanced Vinyl**, **Club Punchy**, **Smooth Ambient**, **Studio Accurate**) or tune Auto Gain (AGC), input gain trim, treble tilt (`0` to `+6 dB/oct`), dB noise floor (`-70` to `-35 dB`), Newtonian gravity falloff, spatial smoothing, onset sensitivity, and audio-driven shader motion with real-time Bass/Mid/High & K/S/H onset meters.
 - **10 Curated Color Palettes:** Switch between Preset Native, Neon Synthwave, Warm Vinyl Amber, WMP Ocean Mist, WMP Fire Storm, Acid Phosphor CRT, Velvet Midnight Jazz, Arctic Aurora, Psychedelic Sunset, and Monochrome Silver — applied simultaneously to OpenGL shaders and WS2812B LEDs.
 - **Turntable Bluetooth Wizard (`BT_SCAN` / `BT_PAIR` / `BT_FORGET`):** Scans nearby Bluetooth emitters from the Pi Zero W, pairs/connects with `OK`, and forgets old devices with `◀` — no SSH required after setup.
 - **In-App LED Strip Tuning (`LED_CFG`):** Adjust LED mode (`Reactive` / `Warm Ambient` / `Off`), brightness (`0–255`), and strip length (`10–300`) directly from the TV remote; saved automatically to `/etc/vinyl-bridge.conf`.

@@ -19,12 +19,33 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.roundToInt
 import org.json.JSONObject
 import java.io.FileDescriptor
 import java.io.PrintWriter
 
 class MainActivity : Activity() {
     data class BtDeviceItem(val mac: String, val name: String, val paired: Boolean, val connected: Boolean)
+    data class DspProfile(
+        val name: String,
+        val agc: Boolean,
+        val gain: Float,
+        val tilt: Float,
+        val floorDb: Float,
+        val gravity: Float,
+        val smooth: Float,
+        val onset: Float,
+        val motion: Float,
+    )
+
+    companion object {
+        private val DSP_PROFILES = listOf(
+            DspProfile("Balanced Vinyl", true, 1.4f, 1.0f, -55f, 1.0f, 0.35f, 1.0f, 1.0f),
+            DspProfile("Club Punchy", true, 1.6f, 0.8f, -48f, 1.5f, 0.20f, 1.45f, 1.5f),
+            DspProfile("Smooth Ambient", true, 1.3f, 1.1f, -60f, 0.4f, 0.75f, 0.75f, 0.5f),
+            DspProfile("Studio Accurate", false, 1.0f, 0.0f, -65f, 0.0f, 0.0f, 1.0f, 0.0f),
+        )
+    }
 
     private lateinit var glView: GLSurfaceView
     private lateinit var engine: AudioEngine
@@ -37,6 +58,9 @@ class MainActivity : Activity() {
 
     private lateinit var drawerBox: LinearLayout
     private lateinit var drawerRows: ArrayList<TextView>
+    private lateinit var dspBox: LinearLayout
+    private lateinit var dspRows: ArrayList<TextView>
+    private lateinit var dspMeterView: TextView
     private lateinit var wizardBox: LinearLayout
     private lateinit var wizardTitle: TextView
     private lateinit var wizardStatus: TextView
@@ -49,6 +73,9 @@ class MainActivity : Activity() {
     // App settings & states
     private var drawerVisible = false
     private var drawerSelected = 0
+    private var dspVisible = false
+    private var dspSelected = 0
+    private var dspProfileName = "Balanced Vinyl"
     private var wizardVisible = false
     private var wizardSelected = 0
     private var benchOverlayVisible = false
@@ -76,6 +103,7 @@ class MainActivity : Activity() {
         override fun run() {
             if (hudView.visibility == View.VISIBLE) updateHudText()
             if (drawerVisible) refreshDrawer()
+            if (dspVisible) refreshDspMenu()
             updateBridgeHintVisibility()
             handler.postDelayed(this, 120)
         }
@@ -90,6 +118,7 @@ class MainActivity : Activity() {
         }
 
         val analyzer = AudioAnalyzer()
+        loadDspPrefs(analyzer)
         engine = AudioEngine(applicationContext, analyzer)
         engine.avSyncMs = prefs.getInt("av_sync_ms", 0).coerceIn(-200, 200)
         projectM = ProjectMBridge(applicationContext)
@@ -227,26 +256,26 @@ class MainActivity : Activity() {
             ).apply { setMargins(36, 16, 36, 26) }
         )
 
-        // Left-side D-Pad Settings Drawer (13 rows)
+        // Left-side D-Pad Settings Drawer (14 compact rows)
         drawerBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 20, 24, 20)
+            setPadding(22, 16, 22, 16)
             background = cardBg(0xE8)
             visibility = View.GONE
         }
         val dTitle = TextView(this).apply {
             setTextColor(0xFF7BE0FF.toInt())
-            textSize = 17f
+            textSize = 16.5f
             typeface = Typeface.DEFAULT_BOLD
             text = "VinylViz Settings  (◀/▶ Change  •  OK Select  •  BACK Close)"
-            setPadding(8, 0, 8, 10)
+            setPadding(8, 0, 8, 8)
         }
         drawerBox.addView(dTitle)
         drawerRows = ArrayList()
-        for (i in 0 until 13) {
+        for (i in 0 until 14) {
             val row = TextView(this).apply {
-                textSize = 14f
-                setPadding(16, 6, 16, 6)
+                textSize = 13.5f
+                setPadding(16, 4, 16, 4)
             }
             drawerRows.add(row)
             drawerBox.addView(row)
@@ -254,6 +283,43 @@ class MainActivity : Activity() {
         root.addView(
             drawerBox,
             FrameLayout.LayoutParams(680, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START)
+                .apply { setMargins(36, 16, 20, 16) }
+        )
+
+        // Left-side Live Audio Reactivity & DSP Tuning Sub-Menu (10 rows + live telemetry)
+        dspBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(22, 18, 22, 18)
+            background = cardBg(0xD8)
+            visibility = View.GONE
+        }
+        val dspTitle = TextView(this).apply {
+            setTextColor(0xFF7BE0FF.toInt())
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            text = "Audio Reactivity & DSP  (◀/▶ Tune  •  OK Toggle  •  BACK Return)"
+            setPadding(8, 0, 8, 8)
+        }
+        dspBox.addView(dspTitle)
+        dspRows = ArrayList()
+        for (i in 0 until 10) {
+            val row = TextView(this).apply {
+                textSize = 14f
+                setPadding(16, 6, 16, 6)
+            }
+            dspRows.add(row)
+            dspBox.addView(row)
+        }
+        dspMeterView = TextView(this).apply {
+            setTextColor(0xFFB8D4FF.toInt())
+            textSize = 12.5f
+            typeface = Typeface.MONOSPACE
+            setPadding(12, 10, 12, 0)
+        }
+        dspBox.addView(dspMeterView)
+        root.addView(
+            dspBox,
+            FrameLayout.LayoutParams(620, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START)
                 .apply { setMargins(36, 16, 20, 16) }
         )
 
@@ -310,6 +376,7 @@ class MainActivity : Activity() {
             !engine.isUsbConnected &&
             !engine.isExternalPlaying &&
             !drawerVisible &&
+            !dspVisible &&
             !wizardVisible &&
             !benchOverlayVisible
         val target = if (show) View.VISIBLE else View.GONE
@@ -398,6 +465,174 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun loadDspPrefs(a: AudioAnalyzer) {
+        dspProfileName = prefs.getString("dsp_profile", "Balanced Vinyl") ?: "Balanced Vinyl"
+        a.autoGainEnabled = prefs.getBoolean("dsp_agc", true)
+        a.gain = prefs.getFloat("dsp_gain", 1.4f).coerceIn(0.4f, 4.0f)
+        a.trebleTilt = prefs.getFloat("dsp_tilt", 1.0f).coerceIn(0.0f, 2.0f)
+        a.noiseFloorDb = prefs.getFloat("dsp_floor", -55f).coerceIn(-70f, -35f)
+        a.gravityStrength = prefs.getFloat("dsp_gravity", 1.0f).coerceIn(0.0f, 2.0f)
+        a.spatialSmooth = prefs.getFloat("dsp_smooth", 0.35f).coerceIn(0.0f, 1.0f)
+        a.onsetSensitivity = prefs.getFloat("dsp_onset", 1.0f).coerceIn(0.4f, 2.0f)
+        a.audioTimeScale = prefs.getFloat("dsp_motion", 1.0f).coerceIn(0.0f, 2.0f)
+    }
+
+    private fun saveDspPrefs() {
+        val a = engine.analyzer
+        prefs.edit()
+            .putString("dsp_profile", dspProfileName)
+            .putBoolean("dsp_agc", a.autoGainEnabled)
+            .putFloat("dsp_gain", a.gain)
+            .putFloat("dsp_tilt", a.trebleTilt)
+            .putFloat("dsp_floor", a.noiseFloorDb)
+            .putFloat("dsp_gravity", a.gravityStrength)
+            .putFloat("dsp_smooth", a.spatialSmooth)
+            .putFloat("dsp_onset", a.onsetSensitivity)
+            .putFloat("dsp_motion", a.audioTimeScale)
+            .apply()
+    }
+
+    private fun applyDspProfile(prof: DspProfile) {
+        val a = engine.analyzer
+        dspProfileName = prof.name
+        a.autoGainEnabled = prof.agc
+        a.gain = prof.gain
+        a.trebleTilt = prof.tilt
+        a.noiseFloorDb = prof.floorDb
+        a.gravityStrength = prof.gravity
+        a.spatialSmooth = prof.smooth
+        a.onsetSensitivity = prof.onset
+        a.audioTimeScale = prof.motion
+        saveDspPrefs()
+    }
+
+    private fun openDspMenu() {
+        dspVisible = true
+        dspSelected = 0
+        dspBox.visibility = View.VISIBLE
+        updateBridgeHintVisibility()
+        refreshDspMenu()
+    }
+
+    private fun closeDspMenu(returnToDrawer: Boolean) {
+        dspVisible = false
+        dspBox.visibility = View.GONE
+        if (returnToDrawer) {
+            openDrawer()
+        } else {
+            updateBridgeHintVisibility()
+        }
+    }
+
+    private fun refreshDspMenu() {
+        val a = engine.analyzer
+        val tiltStr = if (a.trebleTilt <= 0.01f) {
+            "Flat (0.0 dB/oct)"
+        } else {
+            String.format("+%.1f dB/oct", a.trebleTilt * 3.0f)
+        }
+        val gravStr = if (a.gravityStrength <= 0.01f) {
+            "OFF (Exp)"
+        } else {
+            String.format("%.1fx", a.gravityStrength)
+        }
+        val motionStr = if (a.audioTimeScale <= 0.01f) {
+            "OFF (Constant)"
+        } else {
+            String.format("%.1fx", a.audioTimeScale)
+        }
+        val agcStr = if (a.autoGainEnabled) {
+            "ON (${String.format("%.2fx", a.agcMultiplier)})"
+        } else {
+            "OFF"
+        }
+        val labels = listOf(
+            "DSP Profile:  $dspProfileName",
+            "Auto Gain (AGC):  $agcStr",
+            "Input Gain Trim:  ${String.format("%.1fx", a.gain)}",
+            "Treble Tilt:  $tiltStr",
+            "Dynamic Range Floor:  ${a.noiseFloorDb.roundToInt()} dB",
+            "Bar Gravity Falloff:  $gravStr",
+            "Spectrum Smoothing:  ${(a.spatialSmooth * 100f).roundToInt()}%",
+            "Beat/Onset Sensitivity:  ${String.format("%.1fx", a.onsetSensitivity)}",
+            "Audio-Driven Motion:  $motionStr",
+            "Reset to Balanced Vinyl  [OK]",
+        )
+        for (i in dspRows.indices) {
+            val tv = dspRows[i]
+            val sel = (i == dspSelected)
+            tv.text = (if (sel) "▶  " else "    ") + labels[i]
+            tv.setTextColor(if (sel) 0xFF0A101D.toInt() else Color.WHITE)
+            tv.setBackgroundColor(if (sel) 0xFF7BE0FF.toInt() else Color.TRANSPARENT)
+            tv.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+        val m = a.latestSnapshot().metrics
+        val kDot = if (m.kick > 0.25f) "●" else "○"
+        val sDot = if (m.snare > 0.25f) "●" else "○"
+        val hDot = if (m.hihat > 0.25f) "●" else "○"
+        dspMeterView.text = String.format(
+            "AGC %.2fx | B %.2f M %.2f H %.2f | K %s S %s H %s",
+            a.agcMultiplier, m.bass, m.mid, m.high, kDot, sDot, hDot
+        )
+    }
+
+    private fun adjustDspItem(dir: Int) {
+        val a = engine.analyzer
+        val defProf = DSP_PROFILES[0]
+        when (dspSelected) {
+            0 -> {
+                val step = if (dir == 0) 1 else dir
+                val cur = DSP_PROFILES.indexOfFirst { it.name == dspProfileName }
+                val nextIdx = if (cur < 0) 0 else (cur + step + DSP_PROFILES.size) % DSP_PROFILES.size
+                applyDspProfile(DSP_PROFILES[nextIdx])
+            }
+            1 -> {
+                a.autoGainEnabled = !a.autoGainEnabled
+                dspProfileName = "Custom"
+                saveDspPrefs()
+            }
+            2 -> {
+                a.gain = if (dir == 0) defProf.gain else ((a.gain + dir * 0.2f) * 10f).roundToInt().div(10f).coerceIn(0.4f, 4.0f)
+                dspProfileName = "Custom"
+                saveDspPrefs()
+            }
+            3 -> {
+                a.trebleTilt = if (dir == 0) defProf.tilt else ((a.trebleTilt + dir * 0.1f) * 10f).roundToInt().div(10f).coerceIn(0.0f, 2.0f)
+                dspProfileName = "Custom"
+                saveDspPrefs()
+            }
+            4 -> {
+                a.noiseFloorDb = if (dir == 0) defProf.floorDb else ((a.noiseFloorDb + dir * 5f).roundToInt()).toFloat().coerceIn(-70f, -35f)
+                dspProfileName = "Custom"
+                saveDspPrefs()
+            }
+            5 -> {
+                a.gravityStrength = if (dir == 0) defProf.gravity else ((a.gravityStrength + dir * 0.2f) * 10f).roundToInt().div(10f).coerceIn(0.0f, 2.0f)
+                dspProfileName = "Custom"
+                saveDspPrefs()
+            }
+            6 -> {
+                a.spatialSmooth = if (dir == 0) defProf.smooth else ((a.spatialSmooth + dir * 0.05f) * 20f).roundToInt().div(20f).coerceIn(0.0f, 1.0f)
+                dspProfileName = "Custom"
+                saveDspPrefs()
+            }
+            7 -> {
+                a.onsetSensitivity = if (dir == 0) defProf.onset else ((a.onsetSensitivity + dir * 0.1f) * 10f).roundToInt().div(10f).coerceIn(0.4f, 2.0f)
+                dspProfileName = "Custom"
+                saveDspPrefs()
+            }
+            8 -> {
+                a.audioTimeScale = if (dir == 0) defProf.motion else ((a.audioTimeScale + dir * 0.1f) * 10f).roundToInt().div(10f).coerceIn(0.0f, 2.0f)
+                dspProfileName = "Custom"
+                saveDspPrefs()
+            }
+            9 -> if (dir == 0) {
+                applyDspProfile(defProf)
+            }
+        }
+        refreshDspMenu()
+    }
+
     private fun openDrawer() {
         drawerVisible = true
         drawerBox.visibility = View.VISIBLE
@@ -458,6 +693,7 @@ class MainActivity : Activity() {
             "Color Palette [${renderer.paletteIndex + 1}/${ColorPalette.PALETTES.size}]:  $palName",
             "Render Quality:  $qStr",
             "A/V Sync Offset:  $syncStr",
+            "Audio Reactivity & DSP:  $dspProfileName  [OK]",
             "LED Strip Mode:  $ledModeName$ledSuffix",
             "LED Brightness:  $piLedBrightness / 255$ledSuffix",
             "LED Count:  $piLedCount LEDs$ledSuffix",
@@ -505,43 +741,50 @@ class MainActivity : Activity() {
                 engine.avSyncMs = nextSync
                 prefs.edit().putInt("av_sync_ms", nextSync).apply()
             }
-            5 -> {
+            5 -> if (dir == 0 || dir == 1) {
+                closeDrawer()
+                openDspMenu()
+                return
+            }
+            6 -> {
                 piLedMode = (piLedMode + step + 3) % 3
                 sendLedConfigToPi()
             }
-            6 -> {
+            7 -> {
                 val delta = if (dir == 0) 15 else dir * 15
                 piLedBrightness = (piLedBrightness + delta).coerceIn(0, 255)
                 sendLedConfigToPi()
             }
-            7 -> {
+            8 -> {
                 val delta = if (dir == 0) 10 else dir * 10
                 val nextCount = (piLedCount + delta).coerceIn(10, 300)
                 piLedCount = nextCount
                 ledMapper.setLedCount(nextCount)
                 sendLedConfigToPi()
             }
-            8 -> {
+            9 -> {
                 val order = listOf("auto", "on", "off")
                 val cur = order.indexOf(piWifiMode).coerceAtLeast(0)
                 val next = order[(cur + step + order.size) % order.size]
                 piWifiMode = next
                 engine.sendControlCommand("WIFI:${next.uppercase()}")
             }
-            9 -> if (dir == 0) {
+            10 -> if (dir == 0) {
                 closeDrawer()
                 openWizard()
-            }
-            10 -> {
-                engine.cycleMode()
+                return
             }
             11 -> {
+                engine.cycleMode()
+            }
+            12 -> {
                 renderer.autoCycle = !renderer.autoCycle
                 prefs.edit().putBoolean("auto_cycle", renderer.autoCycle).apply()
             }
-            12 -> if (dir == 0) {
+            13 -> if (dir == 0) {
                 closeDrawer()
                 triggerBenchmark()
+                return
             }
         }
         refreshDrawer()
@@ -616,6 +859,8 @@ class MainActivity : Activity() {
 
     private fun triggerBenchmark() {
         benchOverlayVisible = true
+        dspVisible = false
+        dspBox.visibility = View.GONE
         // Hide all Android View overlays during measurement so MesonHwc2 uses pure DEVICE composition
         hudView.visibility = View.GONE
         bridgeHintBox.visibility = View.GONE
@@ -656,7 +901,9 @@ class MainActivity : Activity() {
 
     override fun dump(prefix: String, fd: FileDescriptor?, writer: PrintWriter, args: Array<out String>?) {
         super.dump(prefix, fd, writer, args)
+        val a = engine.analyzer
         writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive}")
+        writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)}")
         writer.println("${prefix}VinylVizPi: $piSummary")
         if (renderer.isBenchmarking) {
             writer.println("${prefix}VinylVizBench: RUNNING")
@@ -675,7 +922,7 @@ class MainActivity : Activity() {
     private fun updateHudText() {
         val pName = VisualizerRenderer.PRESET_NAMES[renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)]
         val palName = ColorPalette.PALETTES[renderer.paletteIndex.mod(ColorPalette.PALETTES.size)].name
-        val gainStr = String.format("%.1fx", engine.analyzer.gain)
+        val gainStr = String.format("%.1fx", engine.analyzer.gain) + if (engine.analyzer.autoGainEnabled) " (AGC)" else ""
         val fpsStr = String.format("%.0f", renderer.currentFps)
         hudView.text =
             "VinylViz  •  $pName  ($fpsStr fps)\n" +
@@ -729,6 +976,37 @@ class MainActivity : Activity() {
             }
             return true
         }
+        if (dspVisible) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    dspSelected = (dspSelected - 1 + dspRows.size) % dspRows.size
+                    refreshDspMenu()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    dspSelected = (dspSelected + 1) % dspRows.size
+                    refreshDspMenu()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    adjustDspItem(-1)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    adjustDspItem(1)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    adjustDspItem(0)
+                    return true
+                }
+                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> {
+                    closeDspMenu(returnToDrawer = true)
+                    return true
+                }
+            }
+            return true
+        }
         if (drawerVisible) {
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_UP -> {
@@ -777,12 +1055,16 @@ class MainActivity : Activity() {
                 return true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                engine.analyzer.gain = (engine.analyzer.gain + 0.2f).coerceAtMost(4.0f)
+                engine.analyzer.gain = ((engine.analyzer.gain + 0.2f) * 10f).roundToInt().div(10f).coerceAtMost(4.0f)
+                dspProfileName = "Custom"
+                saveDspPrefs()
                 showHud()
                 return true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
-                engine.analyzer.gain = (engine.analyzer.gain - 0.2f).coerceAtLeast(0.4f)
+                engine.analyzer.gain = ((engine.analyzer.gain - 0.2f) * 10f).roundToInt().div(10f).coerceAtLeast(0.4f)
+                dspProfileName = "Custom"
+                saveDspPrefs()
                 showHud()
                 return true
             }

@@ -4,6 +4,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
@@ -14,22 +16,27 @@ import kotlin.math.sqrt
 /**
  * Lock-friendly stereo PCM16 DSP analyzer producing a 512x3 R8 audio texture
  * (row 0 = smoothed FFT spectrum, row 1 = left wave, row 2 = right wave)
- * plus Bass/Mid/High energies and beat onset pulse.
+ * plus Bass/Mid/High energies, stereo VU/correlation, and spectral-flux onsets.
  *
- * Precomputes radix-2 FFT bit-reversal, twiddle factors, log-frequency bin LUT,
- * and log magnitude curve once at init, and computes snapshots off the GL thread.
+ * Uses a 2048-point radix-2 FFT (23.4 Hz/bin @ 48 kHz), gated slow AGC,
+ * +3 dB/oct pink-noise tilt with configurable dB floor, Newtonian bar gravity,
+ * 5-tap Monstercat spatial smoothing, and half-wave rectified per-bin spectral flux.
  */
 class AudioAnalyzer {
     companion object {
         const val TEX_WIDTH = 512
         const val TEX_HEIGHT = 3
-        private const val FFT_SIZE = 512
-        private const val LOG_LUT_SIZE = 1024
+        private const val FFT_SIZE = 2048
+        private const val SPEC_BINS = FFT_SIZE / 2
+        private const val SAMPLE_RATE = 48000f
     }
 
     private val ringL = FloatArray(FFT_SIZE)
     private val ringR = FloatArray(FFT_SIZE)
     private var writeIdx = 0
+
+    private val workL = FloatArray(FFT_SIZE)
+    private val workR = FloatArray(FFT_SIZE)
 
     private val hann = FloatArray(FFT_SIZE) { i ->
         (0.5 * (1.0 - cos(2.0 * PI * i / (FFT_SIZE - 1)))).toFloat()
@@ -37,14 +44,18 @@ class AudioAnalyzer {
     private val bitRev = IntArray(FFT_SIZE)
     private val twiddleRe = FloatArray(FFT_SIZE)
     private val twiddleIm = FloatArray(FFT_SIZE)
-    private val logBin0 = IntArray(TEX_WIDTH)
+    private val logBinStart = IntArray(TEX_WIDTH)
+    private val logBinEnd = IntArray(TEX_WIDTH)
     private val logBinFrac = FloatArray(TEX_WIDTH)
-    private val logCurveLut = FloatArray(LOG_LUT_SIZE + 1)
+    private val octavesFromRef = FloatArray(TEX_WIDTH)
 
     private val fftRe = FloatArray(FFT_SIZE)
     private val fftIm = FloatArray(FFT_SIZE)
-    private val mags = FloatArray(FFT_SIZE / 2)
+    private val mags = FloatArray(SPEC_BINS)
+    private val prevBinLog = FloatArray(SPEC_BINS)
     private val smoothSpec = FloatArray(TEX_WIDTH)
+    private val fallVel = FloatArray(TEX_WIDTH)
+    private val displaySpec = FloatArray(TEX_WIDTH)
 
     class Snapshot(
         val textureBytes: ByteArray = ByteArray(TEX_WIDTH * TEX_HEIGHT),
@@ -68,14 +79,26 @@ class AudioAnalyzer {
         private set
     @Volatile var rmsLevel = 0f
         private set
-    @Volatile var gain = 1.4f
+    @Volatile var agcMultiplier = 1.0f
+        private set
 
-    private var avgBass = 0.05f
+    // Tunable live DSP parameters
+    @Volatile var gain = 1.4f
+    @Volatile var autoGainEnabled = true
+    @Volatile var trebleTilt = 1.0f
+    @Volatile var noiseFloorDb = -55f
+    @Volatile var gravityStrength = 1.0f
+    @Volatile var spatialSmooth = 0.35f
+    @Volatile var onsetSensitivity = 1.0f
+    @Volatile var audioTimeScale = 1.0f
+
+    private var agcMult = 1.0f
+    private var lastSnapshotNs = 0L
     private var holdPeakL = 0f
     private var holdPeakR = 0f
-    private var avgKick = 0.05f
-    private var avgSnare = 0.04f
-    private var avgHihat = 0.03f
+    private var avgKickFlux = 0.005f
+    private var avgSnareFlux = 0.005f
+    private var avgHihatFlux = 0.004f
     private var curKick = 0f
     private var curSnare = 0f
     private var curHihat = 0f
@@ -112,21 +135,27 @@ class AudioAnalyzer {
             half = len
         }
 
-        // Precompute log-spaced FFT bin mapping for 512 columns
-        val specHalf = FFT_SIZE / 2
+        // Precompute log-spaced FFT bin mapping (28 Hz .. 18 kHz) and octave tilt LUT
+        val binHz = SAMPLE_RATE.toDouble() / FFT_SIZE
+        val fMin = 28.0
+        val fMax = 18000.0
+        val ratio = fMax / fMin
         for (x in 0 until TEX_WIDTH) {
             val t = x.toDouble() / (TEX_WIDTH - 1)
-            val fBin = (specHalf - 1).toDouble().pow(t).toFloat()
-            val b0 = fBin.toInt().coerceIn(1, specHalf - 2)
-            logBin0[x] = b0
-            logBinFrac[x] = (fBin - b0).coerceIn(0f, 1f)
+            val freq = fMin * ratio.pow(t)
+            val fBin = freq / binHz
+            val b0 = floor(fBin).toInt().coerceIn(1, SPEC_BINS - 2)
+            logBinStart[x] = b0
+            logBinFrac[x] = (fBin - b0).toFloat().coerceIn(0f, 1f)
+            octavesFromRef[x] = (ln(freq / 250.0) / ln(2.0)).toFloat()
         }
-
-        // Precompute log magnitude compression curve
-        val denom = ln(8.0)
-        for (i in 0..LOG_LUT_SIZE) {
-            val m = i.toDouble() / LOG_LUT_SIZE
-            logCurveLut[i] = (ln(1.0 + m * 7.0) / denom).toFloat().coerceIn(0f, 1f)
+        for (x in 0 until TEX_WIDTH) {
+            if (x < TEX_WIDTH - 1) {
+                val nextB = logBinStart[x + 1]
+                logBinEnd[x] = (nextB - 1).coerceIn(logBinStart[x], SPEC_BINS - 1)
+            } else {
+                logBinEnd[x] = logBinStart[x]
+            }
         }
     }
 
@@ -188,36 +217,77 @@ class AudioAnalyzer {
     }
 
     fun computeSnapshot(): FrameMetrics {
+        val nowNs = System.nanoTime()
+        val dtSec = if (lastSnapshotNs == 0L) {
+            1f / 60f
+        } else {
+            ((nowNs - lastSnapshotNs) / 1e9f).coerceIn(0.004f, 0.05f)
+        }
+        lastSnapshotNs = nowNs
+
         val nextIdx = 1 - publishedIdx
         val target = slots[nextIdx]
         val tex = target.textureBytes
         val outBands = target.bands64
 
-        val g = gain
+        synchronized(lock) {
+            val start = writeIdx
+            val tail = FFT_SIZE - start
+            System.arraycopy(ringL, start, workL, 0, tail)
+            System.arraycopy(ringR, start, workR, 0, tail)
+            if (start > 0) {
+                System.arraycopy(ringL, 0, workL, tail, start)
+                System.arraycopy(ringR, 0, workR, tail, start)
+            }
+        }
+
+        // Measure raw RMS for gated slow AGC
+        var rawSqSum = 0f
+        for (i in 0 until FFT_SIZE) {
+            val m = 0.5f * (workL[i] + workR[i])
+            rawSqSum += m * m
+        }
+        val rawRms = sqrt(rawSqSum / FFT_SIZE)
+
+        val gateRms = 0.008f
+        val targetRms = 0.22f
+        if (!autoGainEnabled) {
+            agcMult += (1f - agcMult) * min(1f, dtSec * 4f)
+        } else if (rawRms > gateRms) {
+            val desired = (targetRms / rawRms).coerceIn(0.35f, 3.2f)
+            val tau = if (desired < agcMult) 0.45f else 3.5f
+            val alpha = 1f - exp(-dtSec / tau)
+            agcMult += (desired - agcMult) * alpha
+        } else {
+            agcMult += (1f - agcMult) * (1f - exp(-dtSec / 8.0f))
+        }
+        agcMultiplier = agcMult
+
+        val effGain = (gain * agcMult).coerceIn(0.2f, 6.0f)
+        val waveOffset = FFT_SIZE - TEX_WIDTH
         var sqSum = 0f
         var sqL = 0f
         var sqR = 0f
         var lrDot = 0f
         var maxL = 0f
         var maxR = 0f
-        synchronized(lock) {
-            val start = writeIdx
-            for (i in 0 until FFT_SIZE) {
-                val p = (start + i) and (FFT_SIZE - 1)
-                val l = (ringL[p] * g).coerceIn(-1f, 1f)
-                val r = (ringR[p] * g).coerceIn(-1f, 1f)
-                val mono = 0.5f * (l + r)
-                sqSum += mono * mono
-                sqL += l * l
-                sqR += r * r
-                lrDot += l * r
-                maxL = max(maxL, abs(l))
-                maxR = max(maxR, abs(r))
-                val rev = bitRev[i]
-                fftRe[rev] = mono * hann[i]
-                fftIm[rev] = 0f
-                tex[TEX_WIDTH + i] = ((l * 0.5f + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte()
-                tex[TEX_WIDTH * 2 + i] = ((r * 0.5f + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte()
+        for (i in 0 until FFT_SIZE) {
+            val l = (workL[i] * effGain).coerceIn(-1f, 1f)
+            val r = (workR[i] * effGain).coerceIn(-1f, 1f)
+            val mono = 0.5f * (l + r)
+            sqSum += mono * mono
+            sqL += l * l
+            sqR += r * r
+            lrDot += l * r
+            maxL = max(maxL, abs(l))
+            maxR = max(maxR, abs(r))
+            val rev = bitRev[i]
+            fftRe[rev] = mono * hann[i]
+            fftIm[rev] = 0f
+            if (i >= waveOffset) {
+                val wIdx = i - waveOffset
+                tex[TEX_WIDTH + wIdx] = ((l * 0.5f + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte()
+                tex[TEX_WIDTH * 2 + wIdx] = ((r * 0.5f + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte()
             }
         }
 
@@ -225,42 +295,84 @@ class AudioAnalyzer {
         rmsLevel = rms
         fftRadix2(fftRe, fftIm)
 
-        // Compute linear bin magnitudes once (256 sqrts total vs 1024)
-        val half = FFT_SIZE / 2
-        for (b in 0 until half) {
+        for (b in 0 until SPEC_BINS) {
             val re = fftRe[b]
             val im = fftIm[b]
             mags[b] = sqrt(re * re + im * im)
         }
 
-        // Map 256 linear FFT bins onto 512 log-spaced columns via LUTs
-        val invScale = 1f / (FFT_SIZE * 0.12f)
+        // Map 1024 linear FFT bins -> 512 log-spaced columns with pink-noise tilt, dB floor, and Newtonian gravity
+        val invNorm = 1f / (FFT_SIZE * 0.25f)
+        val floorDb = noiseFloorDb.coerceIn(-70f, -35f)
+        val ceilDb = -6f
+        val invDbRange = 1f / max(15f, ceilDb - floorDb)
+        val tiltDbPerOct = 3.0f * trebleTilt.coerceIn(0f, 2f)
+        val grav = gravityStrength.coerceIn(0f, 2f)
+        val riseBlend = min(1f, dtSec * 42f)
+        val expDecay = exp(-dtSec * 7.5f)
+
         for (x in 0 until TEX_WIDTH) {
-            val b0 = logBin0[x]
-            val frac = logBinFrac[x]
-            val m0 = mags[b0]
-            val m1 = mags[b0 + 1]
-            val mag = (m0 + (m1 - m0) * frac) * invScale
-            val lutPos = (mag * LOG_LUT_SIZE).toInt().coerceIn(0, LOG_LUT_SIZE)
-            val logMag = logCurveLut[lutPos]
+            val b0 = logBinStart[x]
+            val b1 = logBinEnd[x]
+            val mag = if (b1 <= b0) {
+                val m0 = mags[b0]
+                val m1 = mags[b0 + 1]
+                m0 + (m1 - m0) * logBinFrac[x]
+            } else {
+                var maxM = 0f
+                var sumM = 0f
+                var cnt = 0
+                for (b in b0..b1) {
+                    val mv = mags[b]
+                    if (mv > maxM) maxM = mv
+                    sumM += mv
+                    cnt++
+                }
+                0.7f * maxM + 0.3f * (sumM / cnt)
+            }
+
+            val normMag = mag * invNorm
+            val db = 8.6858896f * ln(normMag + 1e-6f)
+            val tiltedDb = db + octavesFromRef[x] * tiltDbPerOct
+            val targetVal = ((tiltedDb - floorDb) * invDbRange).coerceIn(0f, 1f)
+
             val prev = smoothSpec[x]
-            val next = if (logMag > prev) prev * 0.35f + logMag * 0.65f else prev * 0.86f + logMag * 0.14f
-            smoothSpec[x] = next
-            tex[x] = (next * 255f).toInt().coerceIn(0, 255).toByte()
+            val next = if (targetVal >= prev) {
+                fallVel[x] = 0f
+                prev + (targetVal - prev) * riseBlend
+            } else if (grav <= 0.01f) {
+                fallVel[x] = 0f
+                targetVal + (prev - targetVal) * expDecay
+            } else {
+                fallVel[x] += (2.8f * grav) * dtSec
+                max(targetVal, prev - fallVel[x] * dtSec - 0.18f * dtSec)
+            }
+            smoothSpec[x] = next.coerceIn(0f, 1f)
         }
 
-        // Compute 64 bands + bass/mid/high + kick/snare/hihat onset buckets
+        // 5-tap stride-2 Monstercat spatial smoothing -> texture row 0
+        val sm = spatialSmooth.coerceIn(0f, 1f)
+        for (x in 0 until TEX_WIDTH) {
+            val sM2 = smoothSpec[(x - 4).coerceAtLeast(0)]
+            val sM1 = smoothSpec[(x - 2).coerceAtLeast(0)]
+            val s0 = smoothSpec[x]
+            val sP1 = smoothSpec[(x + 2).coerceAtMost(TEX_WIDTH - 1)]
+            val sP2 = smoothSpec[(x + 4).coerceAtMost(TEX_WIDTH - 1)]
+            val avg5 = (sM2 + 2f * sM1 + 4f * s0 + 2f * sP1 + sP2) * 0.1f
+            val out = (s0 * (1f - sm) + avg5 * sm).coerceIn(0f, 1f)
+            displaySpec[x] = out
+            tex[x] = (out * 255f).toInt().coerceIn(0, 255).toByte()
+        }
+
+        // Compute 64 bands + bass/mid/high energies from smoothed spectrum
         var bSum = 0f
         var mSum = 0f
         var hSum = 0f
-        var kSum = 0f
-        var sSum = 0f
-        var hhSum = 0f
         for (i in 0 until 64) {
             val s0 = i * 8
             var peak = 0f
             for (k in 0 until 8) {
-                peak = max(peak, smoothSpec[s0 + k])
+                peak = max(peak, displaySpec[s0 + k])
             }
             outBands[i] = peak
             when {
@@ -268,9 +380,6 @@ class AudioAnalyzer {
                 i < 36 -> mSum += peak
                 else -> hSum += peak
             }
-            if (i <= 5) kSum += peak
-            if (i in 14..32) sSum += peak
-            if (i >= 44) hhSum += peak
         }
 
         val bVal = (bSum / 12f).coerceIn(0f, 1f)
@@ -281,32 +390,59 @@ class AudioAnalyzer {
         mid = mVal
         high = hVal
 
-        avgBass = avgBass * 0.94f + bVal * 0.06f
-        val hit = if (bVal > avgBass * 1.32f && bVal > 0.18f) min(1f, (bVal - avgBass) * 3.5f) else 0f
-        val beatVal = max(beat * 0.84f, hit)
+        // Half-wave rectified per-bin spectral flux for Kick (~23-140 Hz), Snare (~210-2400 Hz), Hi-Hat (~5-16 kHz)
+        var kickFlux = 0f
+        var snareFlux = 0f
+        var hihatFlux = 0f
+        for (b in 1 until SPEC_BINS) {
+            val curLog = ln(1f + mags[b] * 0.15f)
+            val df = max(0f, curLog - prevBinLog[b])
+            prevBinLog[b] = curLog
+            when {
+                b in 1..6 -> kickFlux += df
+                b in 9..102 -> snareFlux += df
+                b in 213..682 -> hihatFlux += df
+            }
+        }
+        kickFlux /= 6f
+        snareFlux /= 94f
+        hihatFlux /= 470f
+
+        val fluxAlpha = 1f - exp(-dtSec * 3.5f)
+        avgKickFlux += (kickFlux - avgKickFlux) * fluxAlpha
+        avgSnareFlux += (snareFlux - avgSnareFlux) * fluxAlpha
+        avgHihatFlux += (hihatFlux - avgHihatFlux) * fluxAlpha
+
+        val sens = onsetSensitivity.coerceIn(0.4f, 2.0f)
+        val thresh = (1.55f / sens).coerceIn(0.85f, 3.0f)
+        val kFloor = 0.012f
+        val sFloor = 0.006f
+        val hFloor = 0.004f
+
+        val kHit = if (kickFlux > avgKickFlux * thresh && kickFlux > kFloor / sens) {
+            ((kickFlux - avgKickFlux) / (avgKickFlux + kFloor) * 1.15f * sens).coerceIn(0f, 1f)
+        } else 0f
+        val sHit = if (snareFlux > avgSnareFlux * thresh && snareFlux > sFloor / sens) {
+            ((snareFlux - avgSnareFlux) / (avgSnareFlux + sFloor) * 1.35f * sens).coerceIn(0f, 1f)
+        } else 0f
+        val hHit = if (hihatFlux > avgHihatFlux * thresh && hihatFlux > hFloor / sens) {
+            ((hihatFlux - avgHihatFlux) / (avgHihatFlux + hFloor) * 1.55f * sens).coerceIn(0f, 1f)
+        } else 0f
+
+        curKick = max(curKick * exp(-dtSec * 12f), kHit)
+        curSnare = max(curSnare * exp(-dtSec * 11f), sHit)
+        curHihat = max(curHihat * exp(-dtSec * 14f), hHit)
+
+        val beatHit = max(curKick, curSnare * 0.65f)
+        val beatVal = max(beat * exp(-dtSec * 10f), beatHit)
         beat = beatVal
 
         val rmsLVal = sqrt(sqL / FFT_SIZE).coerceIn(0f, 1f)
         val rmsRVal = sqrt(sqR / FFT_SIZE).coerceIn(0f, 1f)
-        holdPeakL = max(holdPeakL * 0.965f, maxL).coerceIn(0f, 1f)
-        holdPeakR = max(holdPeakR * 0.965f, maxR).coerceIn(0f, 1f)
+        val peakDecay = exp(-dtSec * 2.2f)
+        holdPeakL = max(holdPeakL * peakDecay, maxL).coerceIn(0f, 1f)
+        holdPeakR = max(holdPeakR * peakDecay, maxR).coerceIn(0f, 1f)
         val corrVal = (lrDot / sqrt(sqL * sqR + 1e-6f)).coerceIn(-1f, 1f)
-
-        val kickBand = (kSum / 6f).coerceIn(0f, 1f)
-        val snareBand = (sSum / 19f).coerceIn(0f, 1f)
-        val hihatBand = (hhSum / 20f).coerceIn(0f, 1f)
-
-        avgKick = avgKick * 0.92f + kickBand * 0.08f
-        val kHit = if (kickBand > avgKick * 1.28f && kickBand > 0.14f) min(1f, (kickBand - avgKick) * 3.8f) else 0f
-        curKick = max(curKick * 0.80f, kHit)
-
-        avgSnare = avgSnare * 0.93f + snareBand * 0.07f
-        val sHit = if (snareBand > avgSnare * 1.25f && snareBand > 0.10f) min(1f, (snareBand - avgSnare) * 4.2f) else 0f
-        curSnare = max(curSnare * 0.82f, sHit)
-
-        avgHihat = avgHihat * 0.91f + hihatBand * 0.09f
-        val hHit = if (hihatBand > avgHihat * 1.22f && hihatBand > 0.05f) min(1f, (hihatBand - avgHihat) * 4.8f) else 0f
-        curHihat = max(curHihat * 0.78f, hHit)
 
         val fm = FrameMetrics(
             bVal, mVal, hVal, beatVal, rms,

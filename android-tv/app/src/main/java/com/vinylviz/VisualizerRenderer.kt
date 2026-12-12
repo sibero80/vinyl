@@ -138,6 +138,7 @@ class VisualizerRenderer(
     private var canCacheProgramBinary = false
     private var startNs = System.nanoTime()
     private var prevFrameNs = System.nanoTime()
+    private var audioTimeSec = 0.0
     private var lastLedSendMs = 0L
     private var lastCycleMs = System.currentTimeMillis()
 
@@ -656,7 +657,18 @@ class VisualizerRenderer(
         val snap = engine.analyzer.latestSnapshot()
         val metrics = snap.metrics
         val texBytes = snap.textureBytes
-        val tSec = ((frameNs - startNs) / 1e9).toFloat()
+
+        val timeScale = engine.analyzer.audioTimeScale.coerceIn(0f, 2f)
+        val speedMult = if (timeScale <= 0.001f) {
+            1.0
+        } else {
+            val energy = metrics.bass * 0.55 + metrics.mid * 0.30 + metrics.high * 0.15
+            val surge = metrics.beat * 1.10 + metrics.kick * 0.45
+            (1.0 + timeScale * ((energy - 0.32) * 0.85 + surge * 0.80)).coerceIn(0.35, 3.0)
+        }
+        audioTimeSec += dtSec.toDouble() * speedMult
+        val tSec = audioTimeSec.toFloat()
+        val simDtSec = (dtSec * speedMult.toFloat().coerceIn(0.5f, 2.0f)).coerceIn(0.001f, 0.05f)
 
         if (nowMs - lastLedSendMs >= 33L) {
             lastLedSendMs = nowMs
@@ -802,7 +814,7 @@ class VisualizerRenderer(
         drawWarpMesh(locs.aPos)
 
         if (activePreset == 14 && supportsCompute && particleSsbo != 0) {
-            dispatchComputeGalaxy(tSec, dtSec, metrics)
+            dispatchComputeGalaxy(tSec, simDtSec, metrics)
         } else if (activePreset == 20) {
             drawCrtVectorBeam(pal, metrics, texBytes)
         }

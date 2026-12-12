@@ -2,6 +2,17 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [3.3.0] - 2026-12-12
+### Added
+- **2048-Point Radix-2 FFT & Studio DSP Pipeline (`AudioAnalyzer.kt`):**
+  - Expanded FFT resolution from 512 to **2048 points** (`23.4 Hz/bin` @ 48 kHz) mapped onto log-spaced columns (`28 Hz – 18 kHz`) for 4× sharper sub-bass separation off the GL thread.
+  - Added **Gated Slow Auto Gain Control (AGC)** with a silence noise-floor gate so quiet LP pressings and hot masters normalize cleanly without boosting vinyl groove crackle.
+  - Added **Pink-Noise Tilt Compensation** (default `+3.0 dB/oct` around `250 Hz`) and configurable **True dB Dynamic Range Floor** (`-70` to `-35 dB`).
+  - Replaced simple band-energy thresholds with **Half-Wave Rectified Per-Bin Spectral Flux** for Kick (`23–140 Hz`), Snare (`210–2400 Hz`), Hi-Hat (`5–16 kHz`), and global beat transients.
+  - Added **Newtonian Gravity Falloff** and **5-Tap Stride-2 Monstercat Spatial Smoothing** across spectrum columns.
+- **Audio-Modulated Shader Time (`VisualizerRenderer.kt`):** Integrated frame energy and beat/kick surges into continuous shader time (`audioTimeSec`) and particle compute `dt` so tunnels, warps, and particles physically accelerate on beats.
+- **In-App Audio Reactivity & DSP Tuning Sub-Menu (`MainActivity.kt`):** Added a left-anchored translucent sub-menu (`Settings -> Audio Reactivity & DSP`) with 4 curated profiles (*Balanced Vinyl*, *Club Punchy*, *Smooth Ambient*, *Studio Accurate*), live slider tuning persisted to `SharedPreferences`, and a real-time Bass/Mid/High & K/S/H onset telemetry bar.
+
 ## [3.2.0] - 2026-12-12
 ### Added
 - **5 New Open-Source Visualizer Styles (#18–#22, 23 Total Presets):**
