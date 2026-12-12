@@ -171,6 +171,11 @@ class MainActivity : Activity() {
             applyRenderQuality(q)
             prefs.edit().putInt("render_quality", q).apply()
         }
+        val presetExtra = intent.getIntExtra("preset", -1)
+        if (presetExtra in VisualizerRenderer.PRESET_NAMES.indices) {
+            renderer.presetIndex = presetExtra
+            prefs.edit().putInt("preset_idx", presetExtra).apply()
+        }
         val piCmd = intent.getStringExtra("pi_cmd")
         if (!piCmd.isNullOrBlank()) {
             handler.postDelayed({ engine.sendControlCommand(piCmd) }, 400)

@@ -62,8 +62,8 @@ class AudioAnalyzer {
     private val salience = FloatArray(256)
     private val hpsScores = FloatArray(86)
     private val ossRing = FloatArray(256)
-    private val ossWork = FloatArray(160)
-    private val acCorr = FloatArray(96)
+    private val ossWork = FloatArray(220)
+    private val acCorr = FloatArray(188)
     private val smoothSpec = FloatArray(TEX_WIDTH)
     private val fallVel = FloatArray(TEX_WIDTH)
     private val displaySpec = FloatArray(TEX_WIDTH)
@@ -680,53 +680,46 @@ class AudioAnalyzer {
         val sRatio = snareFlux / (avgSnareFlux + 0.008f)
         val hRatio = hihatFlux / (avgHihatFlux + 0.005f)
 
-        val kGate = (1.58f / sens).coerceIn(1.08f, 2.8f)
-        val sGate = (1.55f / sens).coerceIn(1.08f, 2.8f)
-        val hGate = (1.52f / sens).coerceIn(1.06f, 2.8f)
+        val kGate = (1.65f / sens).coerceIn(1.15f, 3.0f)
+        val sGate = (1.65f / sens).coerceIn(1.15f, 3.0f)
+        val hGate = (1.60f / sens).coerceIn(1.12f, 3.0f)
 
-        val kHit = if (kRatio > kGate && kickFlux > 0.016f / sens) {
-            val raw = ((kRatio - 1.20f / sens) * 0.78f * sens).coerceIn(0f, 1f)
-            raw * (2f - raw)
+        val kHit = if (kRatio > kGate && kickFlux > 0.020f / sens) {
+            ((kRatio - kGate) * 0.42f * sens).coerceIn(0f, 1f)
         } else 0f
-        val sHit = if (sRatio > sGate && snareFlux > 0.008f / sens) {
-            val raw = ((sRatio - 1.20f / sens) * 0.85f * sens).coerceIn(0f, 1f)
-            raw * (2f - raw)
+        val sHit = if (sRatio > sGate && snareFlux > 0.010f / sens) {
+            ((sRatio - sGate) * 0.45f * sens).coerceIn(0f, 1f)
         } else 0f
-        val hHit = if (hRatio > hGate && hihatFlux > 0.004f / sens) {
-            val raw = ((hRatio - 1.18f / sens) * 0.95f * sens).coerceIn(0f, 1f)
-            raw * (2f - raw)
+        val hHit = if (hRatio > hGate && hihatFlux > 0.006f / sens) {
+            ((hRatio - hGate) * 0.48f * sens).coerceIn(0f, 1f)
         } else 0f
 
-        curKick = max(curKick * exp(-dtSec * 7.5f), kHit).let { if (it < 0.02f) 0f else it }
-        curSnare = max(curSnare * exp(-dtSec * 9.5f), sHit).let { if (it < 0.02f) 0f else it }
-        curHihat = max(curHihat * exp(-dtSec * 15f), hHit).let { if (it < 0.02f) 0f else it }
+        curKick = max(curKick * exp(-dtSec * 8.5f), kHit).let { if (it < 0.02f) 0f else it }
+        curSnare = max(curSnare * exp(-dtSec * 11.0f), sHit).let { if (it < 0.02f) 0f else it }
+        curHihat = max(curHihat * exp(-dtSec * 16.0f), hHit).let { if (it < 0.02f) 0f else it }
 
         // 50 Hz autocorrelation tempo comb-filter (65–176 BPM) + 4-beat bar clock
-        ossPeak = max(ossPeak, (kickFlux * 2.5f + snareFlux * 1.3f).coerceIn(0f, 4f))
+        val ossStepVal = max(max(kHit, sHit * 0.95f), hHit * 0.20f)
+        ossPeak = max(ossPeak, ossStepVal)
         ossAccumSec += dtSec
         while (ossAccumSec >= 0.020f) {
             ossRing[ossWrite] = ossPeak
             ossWrite = (ossWrite + 1) and 255
             ossFilled = min(256, ossFilled + 1)
             ossAccumSec -= 0.020f
-            ossPeak *= 0.5f
+            ossPeak = 0f
         }
         bpmEvalAccum += dtSec
         if (bpmEvalAccum >= 0.25f) {
             bpmEvalAccum = 0f
-            if (ossFilled >= 90 && rawRms > 0.012f && curIdleLevel < 0.5f) {
-                val winN = min(160, ossFilled)
+            if (ossFilled >= 110 && rawRms > 0.012f && curIdleLevel < 0.5f) {
+                val winN = min(220, ossFilled)
                 val startIdx = (ossWrite - winN + 256) and 255
-                var mean = 0f
                 for (i in 0 until winN) {
-                    val v = ossRing[(startIdx + i) and 255]
-                    ossWork[i] = v
-                    mean += v
+                    ossWork[i] = ossRing[(startIdx + i) and 255]
                 }
-                mean /= winN
-                for (i in 0 until winN) ossWork[i] -= mean
 
-                val maxLag = min(92, winN - 12)
+                val maxLag = min(184, winN - 16)
                 for (lag in 16..maxLag) {
                     var sum = 0f
                     for (t in lag until winN) {
@@ -739,9 +732,11 @@ class AudioAnalyzer {
                 for (lag in 17..46) {
                     val c1 = acCorr[lag]
                     val c2 = if (lag * 2 <= maxLag) acCorr[lag * 2] else 0f
+                    val c3 = if (lag * 3 <= maxLag) acCorr[lag * 3] else 0f
+                    val c4 = if (lag * 4 <= maxLag) acCorr[lag * 4] else 0f
                     val bpmLag = 3000.0 / lag
-                    val prior = exp(-0.5 * ((bpmLag - 118.0) / 48.0).pow(2)).toFloat()
-                    val sc = (c1 + 0.45f * c2) * prior
+                    val prior = exp(-0.5 * ((bpmLag - 118.0) / 45.0).pow(2)).toFloat()
+                    val sc = (c1 + 0.65f * c2 + 0.35f * c3 + 0.55f * c4) * prior
                     if (sc > bestScore) {
                         bestScore = sc
                         bestLag = lag
