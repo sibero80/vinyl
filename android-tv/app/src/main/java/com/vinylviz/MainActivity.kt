@@ -176,6 +176,31 @@ class MainActivity : Activity() {
             renderer.presetIndex = presetExtra
             prefs.edit().putInt("preset_idx", presetExtra).apply()
         }
+        val overlayExtra = intent.getIntExtra("overlay", -1)
+        if (overlayExtra in VisualizerRenderer.OVERLAY_NAMES.indices) {
+            renderer.overlayMode = overlayExtra
+            prefs.edit().putInt("overlay_mode", overlayExtra).apply()
+        }
+        val modeExtra = intent.getStringExtra("input_mode")
+        if (!modeExtra.isNullOrBlank()) {
+            when (modeExtra.lowercase()) {
+                "auto" -> engine.setInputMode(AudioEngine.InputMode.AUTO)
+                "usb" -> engine.setInputMode(AudioEngine.InputMode.USB)
+                "udp" -> engine.setInputMode(AudioEngine.InputMode.UDP)
+                "demo" -> engine.setInputMode(AudioEngine.InputMode.DEMO)
+            }
+        }
+        val dspProfExtra = intent.getStringExtra("dsp_profile")
+        if (!dspProfExtra.isNullOrBlank()) {
+            val match = DSP_PROFILES.firstOrNull { it.name.equals(dspProfExtra.trim(), ignoreCase = true) }
+            if (match != null) {
+                applyDspProfile(match)
+            }
+        }
+        val traceSec = intent.getIntExtra("trace_sec", 0)
+        if (traceSec in 2..30) {
+            renderer.startReactivityTrace(java.io.File(filesDir, "reactivity_trace.csv"), traceSec, dspProfileName)
+        }
         val piCmd = intent.getStringExtra("pi_cmd")
         if (!piCmd.isNullOrBlank()) {
             handler.postDelayed({ engine.sendControlCommand(piCmd) }, 400)

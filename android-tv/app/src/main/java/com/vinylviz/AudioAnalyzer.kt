@@ -105,6 +105,8 @@ class AudioAnalyzer {
         private set
     @Volatile var rmsLevel = 0f
         private set
+    @Volatile var rawRmsLevel = 0f
+        private set
     @Volatile var agcMultiplier = 1.0f
         private set
 
@@ -343,6 +345,7 @@ class AudioAnalyzer {
             rawSqSum += m * m
         }
         val rawRms = sqrt(rawSqSum / FFT_SIZE)
+        rawRmsLevel = rawRms
 
         val gateRms = 0.008f
         val targetRms = 0.22f

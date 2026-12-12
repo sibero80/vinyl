@@ -2,6 +2,14 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [3.7.0] - 2026-12-12
+### Added
+- **Audio-Visual Observability & Trace Recorder (`AudioEngine.kt`, `VisualizerRenderer.kt`):**
+  - Instrumented `AudioTrack` playback head latency (`audioBufferLatencyMs`), exact sample position (`demoTrackPosSec`, `externalPlayedSec`), and `rawRmsLevel`.
+  - Added an on-demand `16×9` RGBA8 GPU Visual Probe FBO (`visLuma`, `visPeak`, `visMotion`, `visFlash`, `visCx`, `visCy`) with zero runtime overhead when idle, plus frame-accurate CSV trace recording triggered via `--ei trace_sec N`.
+- **Live `Sync Timeline Debug` Foreground Overlay:** Scrolling 3-second real-time strip comparing Kick (red), Snare (cyan), Melody Pitch (gold), and rendered pixel motion (white) directly on the TV.
+- **Multi-Genre Reactivity Benchmark (`tools/eval_reactivity.py`):** Generates 4 ground-truth tracks (`funk_demo` 120 BPM, `house_club` 128 BPM, `rock_dense` 104 BPM, `jazz_vinyl` 82 BPM), streams PCM over `VIN1` UDP, captures Chromecast traces via ADB, and grades FPS, Kick/Snare/Melody F1, Audio→Visual lag, visual beat contrast ratio, melody pitch/pan correlation, and BPM accuracy.
+
 ## [3.6.0] - 2026-12-12
 ### Added
 - **HPSS + HPS Main Melody Tracker (`AudioAnalyzer.kt`):** Isolates sharp tonal peaks (`187–1922 Hz`) from broadband noise/chords via spectral salience and Harmonic Product Spectrum, outputting `melodyPitch` (`0..1`), `melodyStrength`, `melodyOnset` note triggers, and `melodyPan` (`-1..+1`) via 1-frequency Goertzel stereo tracking (`uMelody`).

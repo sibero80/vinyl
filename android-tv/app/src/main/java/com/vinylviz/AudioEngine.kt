@@ -53,6 +53,16 @@ class AudioEngine(
         private set
     @Volatile var isExternalPlaying = false
         private set
+    @Volatile var audioSubmittedFrames: Long = 0L
+        private set
+    @Volatile var audioPlaybackHeadFrames: Long = 0L
+        private set
+    @Volatile var audioBufferLatencyMs: Float = 0f
+        private set
+    @Volatile var demoTrackPosSec: Float = -1f
+        private set
+    @Volatile var externalPlayedSec: Float = -1f
+        private set
     @Volatile var onControlResponse: ((String) -> Unit)? = null
     @Volatile var onPcmBlock: ((ShortArray, Int) -> Unit)? = null
 
@@ -134,12 +144,16 @@ class AudioEngine(
             InputMode.UDP -> InputMode.DEMO
             InputMode.DEMO -> InputMode.AUTO
         }
-        mode = next
+        setInputMode(next)
+        return next
+    }
+
+    fun setInputMode(target: InputMode) {
+        mode = target
         synchronized(ringLock) {
             ringW = 0; ringRIdx = 0; ringFill = 0; primed = false
             totalUnderruns = 0; totalOverflows = 0
         }
-        return next
     }
 
     fun sendControlCommand(cmd: String): Boolean {
@@ -399,6 +413,7 @@ class AudioEngine(
         var fracPos = 0.0
         var demoT = 0.0
         var demoFrameIdx = 0
+        var extPlayedFrames = 0L
         var lastLogMs = System.currentTimeMillis()
         val notes = doubleArrayOf(110.0, 130.81, 164.81, 196.0, 220.0, 196.0, 164.81, 146.83)
 
@@ -415,26 +430,30 @@ class AudioEngine(
                 analyzer.pushStereoPcm16(pcm, blockFrames)
                 onPcmBlock?.invoke(pcm, blockFrames)
                 track.write(pcm, 0, pcm.size)
-                return
-            }
-            val delay = (abs(offMs) * OUT_RATE) / 1000
-            val readBase = (baseW - delay + DELAY_FRAMES) and (DELAY_FRAMES - 1)
-            for (i in 0 until blockFrames) {
-                val ri = (readBase + i) and (DELAY_FRAMES - 1)
-                delayedPcm[i * 2] = syncBuf[ri * 2]
-                delayedPcm[i * 2 + 1] = syncBuf[ri * 2 + 1]
-            }
-            if (offMs > 0) {
-                // Delay visuals so they match external soundbar/AVR audio latency
-                analyzer.pushStereoPcm16(delayedPcm, blockFrames)
-                onPcmBlock?.invoke(delayedPcm, blockFrames)
-                track.write(pcm, 0, pcm.size)
             } else {
-                // Delay audio so it matches TV video processing latency
-                analyzer.pushStereoPcm16(pcm, blockFrames)
-                onPcmBlock?.invoke(pcm, blockFrames)
-                track.write(delayedPcm, 0, delayedPcm.size)
+                val delay = (abs(offMs) * OUT_RATE) / 1000
+                val readBase = (baseW - delay + DELAY_FRAMES) and (DELAY_FRAMES - 1)
+                for (i in 0 until blockFrames) {
+                    val ri = (readBase + i) and (DELAY_FRAMES - 1)
+                    delayedPcm[i * 2] = syncBuf[ri * 2]
+                    delayedPcm[i * 2 + 1] = syncBuf[ri * 2 + 1]
+                }
+                if (offMs > 0) {
+                    // Delay visuals so they match external soundbar/AVR audio latency
+                    analyzer.pushStereoPcm16(delayedPcm, blockFrames)
+                    onPcmBlock?.invoke(delayedPcm, blockFrames)
+                    track.write(pcm, 0, pcm.size)
+                } else {
+                    // Delay audio so it matches TV video processing latency
+                    analyzer.pushStereoPcm16(pcm, blockFrames)
+                    onPcmBlock?.invoke(pcm, blockFrames)
+                    track.write(delayedPcm, 0, delayedPcm.size)
+                }
             }
+            audioSubmittedFrames += blockFrames
+            val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            audioPlaybackHeadFrames = head
+            audioBufferLatencyMs = (((audioSubmittedFrames - head).coerceIn(0L, 48000L)) * 1000f) / OUT_RATE
         }
 
         while (running.get()) {
@@ -460,6 +479,9 @@ class AudioEngine(
                     isPrimed = primed
                 }
                 if (!isPrimed) {
+                    extPlayedFrames = 0L
+                    externalPlayedSec = -1f
+                    demoTrackPosSec = -1f
                     outPcm.fill(0)
                     emitAligned(outPcm)
                 } else {
@@ -499,6 +521,9 @@ class AudioEngine(
                         available = ringFill
                         isPrimed = primed
                     }
+                    extPlayedFrames += blockFrames
+                    externalPlayedSec = extPlayedFrames.toFloat() / OUT_RATE
+                    demoTrackPosSec = -1f
                     emitAligned(outPcm)
                 }
 
@@ -524,6 +549,8 @@ class AudioEngine(
                 continue
             } else {
                 var idleAvail: Int
+                extPlayedFrames = 0L
+                externalPlayedSec = -1f
                 synchronized(ringLock) {
                     primed = false
                     fadeGain = 0f
@@ -558,6 +585,7 @@ class AudioEngine(
                 if (usingDemoTrack) {
                     val pcmDemo = demo!!
                     val totalDemoFrames = pcmDemo.size / 2
+                    demoTrackPosSec = demoFrameIdx.toFloat() / OUT_RATE
                     for (i in 0 until blockFrames) {
                         val f = (demoFrameIdx + i) % totalDemoFrames
                         outPcm[i * 2] = pcmDemo[f * 2]
@@ -565,6 +593,7 @@ class AudioEngine(
                     }
                     demoFrameIdx = (demoFrameIdx + blockFrames) % totalDemoFrames
                 } else {
+                    demoTrackPosSec = -1f
                     // Built-in math synth fallback while demo track finishes decoding
                     val dt = 1.0 / OUT_RATE
                     for (i in 0 until blockFrames) {

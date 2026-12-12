@@ -5,15 +5,20 @@ import android.opengl.GLES30
 import android.opengl.GLES31
 import android.opengl.GLSurfaceView
 import android.util.Log
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileWriter
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.Random
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.sin
 
 /**
@@ -40,7 +45,12 @@ class VisualizerRenderer(
         private const val MESH_INDEX_COUNT = MESH_COLS * MESH_ROWS * 6
         private const val PM_FBO_W = 1024
         private const val PM_FBO_H = 576
-        val OVERLAY_NAMES = listOf("Off", "Triggered Scope", "Bottom Spectrum", "Corner VU+Scope", "Melody + Stem HUD")
+        private const val PROBE_W = 16
+        private const val PROBE_H = 9
+        private const val TL_LEN = 180
+        val OVERLAY_NAMES = listOf(
+            "Off", "Triggered Scope", "Bottom Spectrum", "Corner VU+Scope", "Melody + Stem HUD", "Sync Timeline Debug"
+        )
         val PRESET_NAMES = listOf(
             "MilkDrop: Plasma Warp",
             "WMP: Alchemy Nebula",
@@ -138,6 +148,8 @@ class VisualizerRenderer(
         private set
     @Volatile var isBenchmarking = false
         private set
+    @Volatile var isTracing = false
+        private set
     @Volatile var lastBenchmarkReport = "Not run yet"
         private set
     @Volatile var supportsCompute = false
@@ -213,6 +225,34 @@ class VisualizerRenderer(
     private var fboAllocated = false
     private var pmFbo = 0
     private var pmTex = 0
+    private var probeFbo = 0
+    private var probeTex = 0
+    private val probeBuf = ByteBuffer.allocateDirect(PROBE_W * PROBE_H * 4)
+    private val prevProbeRgb = FloatArray(PROBE_W * PROBE_H * 3)
+    private var probeInitialized = false
+    private var visLumaMean = 0f
+    private var visLumaPeak = 0f
+    private var visMotion = 0f
+    private var visFlash = 0f
+    private var visCentroidX = 0f
+    private var visCentroidY = 0.5f
+    private var prevVisLumaMean = 0f
+
+    @Volatile private var tracePendingFile: File? = null
+    @Volatile private var tracePendingSec = 0
+    @Volatile private var traceProfileName = ""
+    private var traceWriter: BufferedWriter? = null
+    private var traceStartNs = 0L
+    private var traceEndNs = 0L
+    private var traceFrames = 0
+    private var traceFilePath = ""
+
+    private val tlKick = FloatArray(TL_LEN)
+    private val tlSnare = FloatArray(TL_LEN)
+    private val tlMelP = FloatArray(TL_LEN)
+    private val tlVisMot = FloatArray(TL_LEN)
+    private var tlIdx = 0
+
     private var ping = 0
     private val invalidateAttachment = intArrayOf(GLES30.GL_COLOR_ATTACHMENT0)
     private val invalidateDefaultColor = intArrayOf(GLES30.GL_COLOR)
@@ -265,6 +305,12 @@ class VisualizerRenderer(
         val clamped = q.coerceIn(0, 3)
         renderQuality = clamped
         desiredQuality = clamped
+    }
+
+    fun startReactivityTrace(outFile: File, durationSec: Int, profileName: String) {
+        traceProfileName = profileName.ifBlank { "Custom" }
+        tracePendingSec = durationSec.coerceIn(2, 30)
+        tracePendingFile = outFile
     }
 
     fun startBenchmark(onProgress: (String) -> Unit, onDone: (String) -> Unit) {
@@ -407,6 +453,7 @@ class VisualizerRenderer(
 
         setupFbosForQuality(desiredQuality)
         setupPmFbo()
+        setupProbeFbo()
 
         blitProg = linkProgram(VS_QUAD, FS_BLIT)
         blitAPos = GLES30.glGetAttribLocation(blitProg, "aPos")
@@ -508,6 +555,32 @@ class VisualizerRenderer(
         GLES30.glFramebufferTexture2D(
             GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
             GLES30.GL_TEXTURE_2D, pmTex, 0
+        )
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+    }
+
+    private fun setupProbeFbo() {
+        val ids = IntArray(1)
+        val texs = IntArray(1)
+        GLES30.glGenFramebuffers(1, ids, 0)
+        GLES30.glGenTextures(1, texs, 0)
+        probeFbo = ids[0]
+        probeTex = texs[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, probeTex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+            PROBE_W, PROBE_H, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, probeFbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, probeTex, 0
         )
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -809,8 +882,9 @@ class VisualizerRenderer(
         val tintB = (1f - tintWarm).coerceIn(0.90f, 1.12f)
 
         if (activePreset == PRESET_NAMES.lastIndex && projectM != null && ProjectMBridge.nativeLoaded) {
+            val needProbe = tracePendingFile != null || isTracing || overlayMode == 5
             val needCompose = smoothMix > 0.001f || ambientDim < 0.998f || (timbreColorEnabled && !isBenchmarking)
-            if (screenW <= PM_FBO_W && !needCompose && overlayMode == 0) {
+            if (screenW <= PM_FBO_W && !needCompose && overlayMode == 0 && !needProbe) {
                 // Direct-to-FBO-0 at 540p
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                 GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateDefaultColor, 0)
@@ -827,8 +901,13 @@ class VisualizerRenderer(
                 GLES30.glDisable(GLES30.GL_BLEND)
                 GLES30.glDisable(GLES30.GL_DEPTH_TEST)
                 GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+                if (needProbe) {
+                    sampleVisualProbe(pmFbo, PM_FBO_W, PM_FBO_H)
+                    recordTimelineSample(metrics)
+                    tickReactivityTrace(frameNs, dtSec, activePreset, metrics)
+                }
                 blitFboToScreen(pmFbo, pmTex, PM_FBO_W, PM_FBO_H, smoothMix, ambientDim, tintR, tintG, tintB)
-                if (overlayMode in 1..4 && !isBenchmarking) {
+                if (overlayMode in 1..5 && !isBenchmarking) {
                     drawForegroundOverlay(overlayMode, pal, metrics, snap.bands64, texBytes, ambientDim)
                 }
             }
@@ -926,8 +1005,13 @@ class VisualizerRenderer(
             drawCrtVectorBeam(pal, metrics, texBytes)
         }
 
-        // Pass 2: Blit FBO to framebuffer 0 (glBlitFramebuffer fast path or crossfade/ambient/timbre compose pass)
+        // Pass 2: Probe (when tracing or Timeline overlay active) + Blit FBO to framebuffer 0
         val t2Ns = System.nanoTime()
+        if (tracePendingFile != null || isTracing || overlayMode == 5) {
+            sampleVisualProbe(targetFbo, activeFboWidth, activeFboHeight)
+            recordTimelineSample(metrics)
+            tickReactivityTrace(frameNs, dtSec, activePreset, metrics)
+        }
         blitFboToScreen(targetFbo, targetTex, activeFboWidth, activeFboHeight, smoothMix, ambientDim, tintR, tintG, tintB)
         val t3Ns = System.nanoTime()
 
@@ -936,7 +1020,7 @@ class VisualizerRenderer(
         } else if (activePreset == 14 && supportsCompute && particleSsbo != 0) {
             drawComputeParticles(pal, metrics)
         }
-        if (overlayMode in 1..4 && !isBenchmarking) {
+        if (overlayMode in 1..5 && !isBenchmarking) {
             drawForegroundOverlay(overlayMode, pal, metrics, snap.bands64, texBytes, ambientDim)
         }
         val t4Ns = System.nanoTime()
@@ -1338,10 +1422,186 @@ class VisualizerRenderer(
                 GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.92f * ambientDim)
                 GLES30.glDrawArrays(GLES30.GL_LINES, 0, 8)
             }
+            5 -> { // Live Sync Timeline Debug: 3s scrolling Kick (Red), Snare (Cyan), Melody Pitch (Gold), Rendered Motion (White)
+                val bgLines = floatArrayOf(
+                    -0.90f, -0.92f, 0.90f, -0.92f,
+                    -0.90f, -0.66f, 0.90f, -0.66f,
+                )
+                overlayBuf.clear()
+                overlayBuf.put(bgLines, 0, 4)
+                overlayBuf.position(0)
+                GLES30.glEnableVertexAttribArray(lineAPos)
+                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                GLES30.glLineWidth(1.2f)
+                GLES30.glUniform4f(lineUCol, 0.40f, 0.50f, 0.65f, 0.45f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 0, 4)
+
+                fun drawTl(arr: FloatArray, scale: Float, r: Float, g: Float, b: Float) {
+                    for (i in 0 until TL_LEN) {
+                        val idx = (tlIdx + i) % TL_LEN
+                        overlayArr[i * 2] = -0.90f + (i.toFloat() / (TL_LEN - 1)) * 1.80f
+                        overlayArr[i * 2 + 1] = (-0.92f + (arr[idx] * scale).coerceIn(0f, 1f) * 0.25f)
+                    }
+                    overlayBuf.clear()
+                    overlayBuf.put(overlayArr, 0, TL_LEN * 2)
+                    overlayBuf.position(0)
+                    GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                    GLES30.glLineWidth(2.4f)
+                    GLES30.glUniform4f(lineUCol, r, g, b, 0.92f * ambientDim)
+                    GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, TL_LEN)
+                }
+
+                drawTl(tlKick, 1.0f, 1.0f, 0.25f, 0.25f)
+                drawTl(tlSnare, 1.0f, 0.20f, 0.90f, 1.0f)
+                drawTl(tlMelP, 1.0f, 1.0f, 0.85f, 0.20f)
+                drawTl(tlVisMot, 4.0f, 0.96f, 0.96f, 0.96f)
+            }
         }
 
         GLES30.glDisableVertexAttribArray(lineAPos)
         GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun sampleVisualProbe(srcFbo: Int, srcW: Int, srcH: Int) {
+        if (probeFbo == 0) return
+        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, srcFbo)
+        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, probeFbo)
+        GLES30.glBlitFramebuffer(
+            0, 0, srcW, srcH,
+            0, 0, PROBE_W, PROBE_H,
+            GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_LINEAR
+        )
+        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, probeFbo)
+        probeBuf.clear()
+        GLES30.glReadPixels(0, 0, PROBE_W, PROBE_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, probeBuf)
+        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        var lumaSum = 0f
+        var lumaMax = 0f
+        var motSum = 0f
+        var wSum = 0f
+        var wxSum = 0f
+        var wySum = 0f
+        val nPix = PROBE_W * PROBE_H
+        for (y in 0 until PROBE_H) {
+            val ny = y.toFloat() / (PROBE_H - 1)
+            for (x in 0 until PROBE_W) {
+                val nx = (x.toFloat() / (PROBE_W - 1)) * 2f - 1f
+                val pIdx = y * PROBE_W + x
+                val bOff = pIdx * 4
+                val r = (probeBuf.get(bOff).toInt() and 0xFF) / 255f
+                val g = (probeBuf.get(bOff + 1).toInt() and 0xFF) / 255f
+                val b = (probeBuf.get(bOff + 2).toInt() and 0xFF) / 255f
+                val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                lumaSum += luma
+                if (luma > lumaMax) lumaMax = luma
+
+                val prevOff = pIdx * 3
+                if (probeInitialized) {
+                    motSum += (abs(r - prevProbeRgb[prevOff]) + abs(g - prevProbeRgb[prevOff + 1]) + abs(b - prevProbeRgb[prevOff + 2])) / 3f
+                }
+                prevProbeRgb[prevOff] = r
+                prevProbeRgb[prevOff + 1] = g
+                prevProbeRgb[prevOff + 2] = b
+
+                val w = luma * luma
+                wSum += w
+                wxSum += w * nx
+                wySum += w * ny
+            }
+        }
+        val meanL = lumaSum / nPix
+        visLumaMean = meanL
+        visLumaPeak = lumaMax
+        visMotion = if (probeInitialized) motSum / nPix else 0f
+        visFlash = if (probeInitialized) max(0f, meanL - prevVisLumaMean) else 0f
+        prevVisLumaMean = meanL
+        if (wSum > 1e-4f) {
+            visCentroidX = (wxSum / wSum).coerceIn(-1f, 1f)
+            visCentroidY = (wySum / wSum).coerceIn(0f, 1f)
+        } else {
+            visCentroidX = 0f
+            visCentroidY = 0.5f
+        }
+        probeInitialized = true
+    }
+
+    private fun recordTimelineSample(metrics: AudioAnalyzer.FrameMetrics) {
+        if (overlayMode != 5) return
+        tlKick[tlIdx] = metrics.kick
+        tlSnare[tlIdx] = metrics.snare
+        tlMelP[tlIdx] = metrics.melodyPitch * (0.15f + 0.85f * metrics.melodyStrength)
+        tlVisMot[tlIdx] = visMotion
+        tlIdx = (tlIdx + 1) % TL_LEN
+    }
+
+    private fun tickReactivityTrace(
+        frameNs: Long,
+        dtSec: Float,
+        activePreset: Int,
+        metrics: AudioAnalyzer.FrameMetrics,
+    ) {
+        val pend = tracePendingFile
+        if (pend != null) {
+            tracePendingFile = null
+            try {
+                traceWriter?.close()
+            } catch (_: Exception) {}
+            try {
+                pend.parentFile?.mkdirs()
+                val w = BufferedWriter(FileWriter(pend, false))
+                w.write("wallMs,dtMs,preset,profile,src,demoPosSec,extPosSec,audioBufMs,rawRms,bass,mid,high,kick,snare,hat,beat,melPitch,melStr,melOnset,melPan,bpm,hype,visLuma,visPeak,visMotion,visFlash,visCx,visCy\n")
+                traceWriter = w
+                traceStartNs = frameNs
+                traceEndNs = frameNs + tracePendingSec * 1_000_000_000L
+                traceFrames = 0
+                traceFilePath = pend.absolutePath
+                isTracing = true
+                Log.i("VinylVizTrace", "START sec=$tracePendingSec preset=$activePreset profile=$traceProfileName path=$traceFilePath")
+            } catch (e: Exception) {
+                Log.e("VinylVizTrace", "Failed to start trace: ${e.message}")
+                isTracing = false
+                traceWriter = null
+            }
+        }
+        val w = traceWriter ?: return
+        if (!isTracing) return
+
+        val wallMs = (frameNs - traceStartNs) / 1e6
+        val dtMs = dtSec * 1000f
+        val srcClean = engine.activeSourceLabel.replace(',', ';')
+        val profClean = traceProfileName.replace(',', ';')
+        try {
+            w.write(
+                String.format(
+                    Locale.US,
+                    "%.2f,%.2f,%d,%s,%s,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+                    wallMs, dtMs, activePreset, profClean, srcClean,
+                    engine.demoTrackPosSec, engine.externalPlayedSec, engine.audioBufferLatencyMs,
+                    engine.analyzer.rawRmsLevel,
+                    metrics.bass, metrics.mid, metrics.high,
+                    metrics.kick, metrics.snare, metrics.hihat, metrics.beat,
+                    metrics.melodyPitch, metrics.melodyStrength, metrics.melodyOnset, metrics.melodyPan,
+                    metrics.bpm, metrics.hype,
+                    visLumaMean, visLumaPeak, visMotion, visFlash, visCentroidX, visCentroidY
+                )
+            )
+            traceFrames++
+        } catch (e: Exception) {
+            Log.e("VinylVizTrace", "Write error: ${e.message}")
+        }
+
+        if (frameNs >= traceEndNs) {
+            isTracing = false
+            try {
+                w.flush()
+                w.close()
+            } catch (_: Exception) {}
+            traceWriter = null
+            Log.i("VinylVizTrace", "DONE frames=$traceFrames path=$traceFilePath")
+        }
     }
 
     private fun tickBenchmark(nowNs: Long) {
