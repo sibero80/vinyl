@@ -65,8 +65,8 @@ LP Turntable ──(BT A2DP @ 44.1kHz)──► Raspberry Pi Zero W / 2 W (BlueA
 
 ## Features & Visualizers
 
-### 23 Hardware-Accelerated OpenGL ES 3.2 Presets
-Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): off-thread **2048-point radix-2 FFT** (`23.4 Hz/bin`) DSP pipeline with gated AGC, pink-noise tilt, half-wave rectified spectral flux, Newtonian bar gravity, and Monstercat spatial smoothing, paired with `256×1` L1-cached palette LUT textures, `32×18` vertex warp mesh, branchless dihedral kaleidoscope folding, `64×128` spectrogram ring texture, `GL_OES_get_program_binary` shader disk cache, adaptive FBO `projectM` upscaling, and pure `MesonHwc2` `DEVICE` hardware scanout.
+### 27 Hardware-Accelerated OpenGL ES 3.2 Presets
+Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): off-thread **2048-point radix-2 FFT** (`23.4 Hz/bin`) DSP pipeline with 28 Hz turntable rumble HPF, gated AGC, pink-noise tilt, 12-note chromagram, verse/chorus hype envelope, half-wave rectified spectral flux, Newtonian bar gravity, and Monstercat spatial smoothing — paired with `256×1` L1-cached palette LUT textures, `32×18` vertex warp mesh, branchless dihedral kaleidoscope folding, `64×128` spectrogram ring texture, `GL_OES_get_program_binary` shader disk cache, adaptive FBO `projectM` upscaling, and pure `MesonHwc2` `DEVICE` hardware scanout.
 
 | # | Preset | Chromecast `720p HWC` FPS |
 |---:|---|---:|
@@ -92,14 +92,18 @@ Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): off-thread *
 | 20 | GLMViz: Waterfall Spectrogram *(scrolling 64×128 spectrogram + live trace)* | *60 FPS target (new in v3.2)* |
 | 21 | CRT: Vector Oscilloscope *(OscilloscopeMusic velocity-dwell phosphor XY beam)* | *60 FPS target (new in v3.2)* |
 | 22 | Onset: Rhythm World *(CurioCrafter/vgalizer kick, snare & hi-hat onset layers)* | *60 FPS target (new in v3.2)* |
-| 23 | MilkDrop Native (`libprojectM` v4, 20 `.milk` presets)* | **59.9 fps** |
+| 23 | WhiteCap: 3D Ridge Terrain *(scrolling perspective Joy Division ridge)* | *60 FPS target (new in v3.5)* |
+| 24 | G-Force: FlowField Ribbon *(curl vector fluid trails + harmonic wave)* | *60 FPS target (new in v3.5)* |
+| 25 | Cymatics: Chladni Plate *(standing-wave nodal sand patterns)* | *60 FPS target (new in v3.5)* |
+| 26 | Vinyl: 33⅓ RPM Platter *(rotating LP, grooves, sheen & tonearm)* | *60 FPS target (new in v3.5)* |
+| 27 | MilkDrop Native (`libprojectM` v4, 20 `.milk` presets)* | **59.9 fps** |
 
-*\*Preset #23 activates automatically when `libprojectM-4.so` is compiled via `./scripts/build-projectm-android.sh`.*
+*\*Preset #27 activates automatically when `libprojectM-4.so` is compiled via `./scripts/build-projectm-android.sh`.*
 
 ### Smart Playback & TV-Remote Control
-- **Audio Reactivity & DSP Tuning Sub-Menu:** Switch live between 4 curated DSP profiles (**Balanced Vinyl**, **Club Punchy**, **Smooth Ambient**, **Studio Accurate**) or tune Auto Gain (AGC), input gain trim, treble tilt (`0` to `+6 dB/oct`), dB noise floor (`-70` to `-35 dB`), Newtonian gravity falloff, spatial smoothing, onset sensitivity, audio-driven shader motion, rising zero-crossing scope lock, spectral-centroid timbre tinting, and vinyl side-end ambient idle — with real-time AGC, live BPM, Bass/Mid/High, and K/S/H onset meters.
-- **Beat-Synced Crossfading & Foreground Overlays:** Cycle presets on strong beats/breaks (*Beat-Synced* / *Fixed 20s*) with 1.4s FBO crossfades, and layer a crisp **Triggered Scope**, **Bottom Spectrum**, or **Corner VU + Goniometer** over any of the 23 visualizers.
-- **10 Curated Color Palettes:** Switch between Preset Native, Neon Synthwave, Warm Vinyl Amber, WMP Ocean Mist, WMP Fire Storm, Acid Phosphor CRT, Velvet Midnight Jazz, Arctic Aurora, Psychedelic Sunset, and Monochrome Silver — applied simultaneously to OpenGL shaders and WS2812B LEDs.
+- **Audio Reactivity & DSP Tuning Sub-Menu:** Switch live between 4 curated DSP profiles (**Balanced Vinyl**, **Club Punchy**, **Smooth Ambient**, **Studio Accurate**) or tune Auto Gain (AGC), input gain trim, treble tilt (`0` to `+6 dB/oct`), dB noise floor (`-70` to `-35 dB`), Newtonian gravity falloff, spatial smoothing, onset sensitivity, audio-driven shader motion, rising zero-crossing scope lock, spectral-centroid timbre tinting, vinyl side-end ambient idle, and a **28 Hz turntable rumble HPF** — with real-time AGC, BPM, Key (`C–B`), Hype %, and K/S/H onset meters.
+- **Favorites (`★`), Beat-Synced Crossfading & Foreground Overlays:** Star favorite presets (`OK ★` in Settings) and cycle **All** or **★ Favorites** on strong beats/breaks with 1.4s FBO crossfades, plus optional **Triggered Scope**, **Bottom Spectrum**, or **Corner VU + Goniometer** overlays over any of the 27 visualizers.
+- **10 Curated Color Palettes + 5 WLED/LedFx Strip Patterns:** Switch between **Center Spectrum**, **Beat Waterfall**, **Bass + Sparkle**, **Dual Stereo VU**, and **Chord Mood Wash** alongside 10 color palettes applied simultaneously to OpenGL shaders and WS2812B LEDs.
 - **Turntable Bluetooth Wizard (`BT_SCAN` / `BT_PAIR` / `BT_FORGET`):** Scans nearby Bluetooth emitters from the Pi Zero W, pairs/connects with `OK`, and forgets old devices with `◀` — no SSH required after setup.
 - **In-App LED Strip Tuning (`LED_CFG`):** Adjust LED mode (`Reactive` / `Warm Ambient` / `Off`), brightness (`0–255`), and strip length (`10–300`) directly from the TV remote; saved automatically to `/etc/vinyl-bridge.conf`.
 - **A/V Sync Offset (`-200ms` to `+200ms`):** Compensate for soundbar/AVR HDMI latency or TV picture processing delay in `10ms` steps.

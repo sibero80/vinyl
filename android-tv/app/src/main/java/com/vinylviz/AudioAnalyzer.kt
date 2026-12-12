@@ -3,6 +3,7 @@ package com.vinylviz
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
@@ -10,6 +11,7 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -29,6 +31,7 @@ class AudioAnalyzer {
         private const val FFT_SIZE = 2048
         private const val SPEC_BINS = FFT_SIZE / 2
         private const val SAMPLE_RATE = 48000f
+        val NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
     }
 
     private val ringL = FloatArray(FFT_SIZE)
@@ -53,9 +56,27 @@ class AudioAnalyzer {
     private val fftIm = FloatArray(FFT_SIZE)
     private val mags = FloatArray(SPEC_BINS)
     private val prevBinLog = FloatArray(SPEC_BINS)
+    private val binPitchClass = IntArray(SPEC_BINS) { -1 }
+    private val chromaRaw = FloatArray(12)
+    private val chromaSmooth = FloatArray(12)
     private val smoothSpec = FloatArray(TEX_WIDTH)
     private val fallVel = FloatArray(TEX_WIDTH)
     private val displaySpec = FloatArray(TEX_WIDTH)
+
+    // 2nd-order Butterworth 28 Hz turntable rumble HPF (DSP path only)
+    private val hpfB0: Double
+    private val hpfB1: Double
+    private val hpfB2: Double
+    private val hpfA1: Double
+    private val hpfA2: Double
+    private var hpfX1L = 0.0
+    private var hpfX2L = 0.0
+    private var hpfY1L = 0.0
+    private var hpfY2L = 0.0
+    private var hpfX1R = 0.0
+    private var hpfX2R = 0.0
+    private var hpfY1R = 0.0
+    private var hpfY2R = 0.0
 
     class Snapshot(
         val textureBytes: ByteArray = ByteArray(TEX_WIDTH * TEX_HEIGHT),
@@ -93,6 +114,7 @@ class AudioAnalyzer {
     @Volatile var audioTimeScale = 1.0f
     @Volatile var scopeTriggerEnabled = true
     @Volatile var ambientIdleEnabled = true
+    @Volatile var rumbleFilterEnabled = true
 
     private var agcMult = 1.0f
     private var lastSnapshotNs = 0L
@@ -100,6 +122,11 @@ class AudioAnalyzer {
     private var curIdleLevel = 0f
     private var smoothCentroid = 0.5f
     private var smoothFlatness = 0.2f
+    private var smoothChromaHue = 0f
+    private var domPitch = 0
+    private var shortEnergy = 0.15f
+    private var longEnergy = 0.15f
+    private var smoothHype = 0.35f
     private var lastKickNs = 0L
     private val ioiRing = FloatArray(8)
     private var ioiCount = 0
@@ -170,6 +197,25 @@ class AudioAnalyzer {
                 logBinEnd[x] = logBinStart[x]
             }
         }
+
+        // Precompute 12-note pitch classes (46.9 Hz .. 6 kHz)
+        for (b in 2..256) {
+            val freq = b * (SAMPLE_RATE.toDouble() / FFT_SIZE)
+            val midi = 69.0 + 12.0 * (ln(freq / 440.0) / ln(2.0))
+            binPitchClass[b] = ((midi.roundToInt() % 12) + 12) % 12
+        }
+
+        // Precompute 28 Hz Butterworth HPF biquad coefficients
+        val w0 = 2.0 * PI * 28.0 / 48000.0
+        val cosW0 = cos(w0)
+        val sinW0 = sin(w0)
+        val alpha = sinW0 / (2.0 * 0.70710678)
+        val a0 = 1.0 + alpha
+        hpfB0 = ((1.0 + cosW0) * 0.5) / a0
+        hpfB1 = -(1.0 + cosW0) / a0
+        hpfB2 = hpfB0
+        hpfA1 = (-2.0 * cosW0) / a0
+        hpfA2 = (1.0 - alpha) / a0
     }
 
     fun startDspThread() {
@@ -214,11 +260,24 @@ class AudioAnalyzer {
     fun pushStereoPcm16(pcm: ShortArray, frameCount: Int) {
         synchronized(lock) {
             var idx = writeIdx
+            val useHpf = rumbleFilterEnabled
             for (i in 0 until frameCount) {
-                val l = pcm[i * 2] / 32768f
-                val r = pcm[i * 2 + 1] / 32768f
-                ringL[idx] = l
-                ringR[idx] = r
+                val rawL = pcm[i * 2] / 32768.0
+                val rawR = pcm[i * 2 + 1] / 32768.0
+                val yL = hpfB0 * rawL + hpfB1 * hpfX1L + hpfB2 * hpfX2L - hpfA1 * hpfY1L - hpfA2 * hpfY2L
+                hpfX2L = hpfX1L
+                hpfX1L = rawL
+                hpfY2L = hpfY1L
+                hpfY1L = yL
+
+                val yR = hpfB0 * rawR + hpfB1 * hpfX1R + hpfB2 * hpfX2R - hpfA1 * hpfY1R - hpfA2 * hpfY2R
+                hpfX2R = hpfX1R
+                hpfX1R = rawR
+                hpfY2R = hpfY1R
+                hpfY1R = yR
+
+                ringL[idx] = (if (useHpf) yL else rawL).toFloat()
+                ringR[idx] = (if (useHpf) yR else rawR).toFloat()
                 idx = (idx + 1) and (FFT_SIZE - 1)
             }
             writeIdx = idx
@@ -372,6 +431,40 @@ class AudioAnalyzer {
         val arithMean = flatLinSum / flatN
         val rawFlat = (geoMean / arithMean).coerceIn(0f, 1f)
         smoothFlatness += (rawFlat - smoothFlatness) * (1f - exp(-dtSec / 0.25f))
+
+        // 12-note Chromagram (bins 2..256 -> C..B) & circular pitch-class hue
+        chromaRaw.fill(0f)
+        for (b in 2..256) {
+            val pc = binPitchClass[b]
+            if (pc >= 0) chromaRaw[pc] += mags[b]
+        }
+        var maxChroma = 1e-4f
+        for (p in 0 until 12) {
+            if (chromaRaw[p] > maxChroma) maxChroma = chromaRaw[p]
+        }
+        val chromaAlpha = 1f - exp(-dtSec / 0.35f)
+        var bestPc = 0
+        var bestPcVal = -1f
+        var sinSum = 0.0
+        var cosSum = 0.0
+        for (p in 0 until 12) {
+            val normC = (chromaRaw[p] / maxChroma).coerceIn(0f, 1f)
+            val smC = chromaSmooth[p] + (normC - chromaSmooth[p]) * chromaAlpha
+            chromaSmooth[p] = smC
+            if (smC > bestPcVal) {
+                bestPcVal = smC
+                bestPc = p
+            }
+            val ang = (2.0 * PI * p) / 12.0
+            sinSum += smC * sin(ang)
+            cosSum += smC * cos(ang)
+        }
+        domPitch = bestPc
+        val rawHue = (((atan2(sinSum, cosSum) / (2.0 * PI)) + 1.0) % 1.0).toFloat()
+        var hueDiff = rawHue - smoothChromaHue
+        if (hueDiff > 0.5f) hueDiff -= 1f
+        if (hueDiff < -0.5f) hueDiff += 1f
+        smoothChromaHue = ((smoothChromaHue + hueDiff * (1f - exp(-dtSec / 0.7f)) + 1f) % 1f)
 
         // Map 1024 linear FFT bins -> 512 log-spaced columns with pink-noise tilt, dB floor, and Newtonian gravity
         val invNorm = 1f / (FFT_SIZE * 0.25f)
@@ -547,6 +640,14 @@ class AudioAnalyzer {
         val beatVal = max(beat * exp(-dtSec * 10f), beatHit)
         beat = beatVal
 
+        // Verse vs Chorus Hype / Drop macro envelope (1.8s fast vs 16s baseline)
+        val curE = rms + 0.35f * (bVal + mVal)
+        shortEnergy += (curE - shortEnergy) * (1f - exp(-dtSec / 1.8f))
+        longEnergy += (curE - longEnergy) * (1f - exp(-dtSec / 16.0f))
+        val hypeRatio = shortEnergy / (longEnergy + 0.04f)
+        val rawHype = ((hypeRatio - 0.85f) * 1.15f + beatVal * 0.18f).coerceIn(0f, 1f)
+        smoothHype += (rawHype - smoothHype) * (1f - exp(-dtSec / 0.8f))
+
         val rmsLVal = sqrt(sqL / FFT_SIZE).coerceIn(0f, 1f)
         val rmsRVal = sqrt(sqR / FFT_SIZE).coerceIn(0f, 1f)
         val peakDecay = exp(-dtSec * 2.2f)
@@ -559,6 +660,7 @@ class AudioAnalyzer {
             rmsLVal, rmsRVal, holdPeakL, holdPeakR, corrVal,
             curKick, curSnare, curHihat,
             smoothCentroid, smoothFlatness, curIdleLevel, estBpm, beatPhase,
+            smoothHype, smoothChromaHue, domPitch,
         )
         target.metrics = fm
         publishedIdx = nextIdx
@@ -622,5 +724,8 @@ class AudioAnalyzer {
         val idleLevel: Float = 0f,
         val bpm: Float = 0f,
         val beatPhase: Float = 0f,
+        val hype: Float = 0.35f,
+        val chromaHue: Float = 0f,
+        val dominantPitch: Int = 0,
     )
 }

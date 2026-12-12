@@ -81,6 +81,7 @@ class MainActivity : Activity() {
     private var benchOverlayVisible = false
     private var bridgeHintDismissed = false
     private val btDevices = ArrayList<BtDeviceItem>()
+    private val favoriteSet = LinkedHashSet<Int>()
 
     // Pi USB control telemetry & LED configuration
     @Volatile private var piWifiMode = "auto"
@@ -132,8 +133,10 @@ class MainActivity : Activity() {
         renderer.paletteIndex = prefs.getInt("palette_idx", 0)
         renderer.overlayMode = prefs.getInt("overlay_mode", 0).coerceIn(0, VisualizerRenderer.OVERLAY_NAMES.lastIndex)
         val legacyCycle = prefs.getBoolean("auto_cycle", false)
-        renderer.autoCycleMode = prefs.getInt("auto_cycle_mode", if (legacyCycle) 2 else 0).coerceIn(0, 2)
+        renderer.autoCycleMode = prefs.getInt("auto_cycle_mode", if (legacyCycle) 2 else 0).coerceIn(0, 3)
         renderer.setRenderQuality(prefs.getInt("render_quality", 1))
+        ledMapper.patternIndex = prefs.getInt("led_pattern", 0).coerceIn(0, LedColorMapper.PATTERN_NAMES.lastIndex)
+        loadFavorites()
         loadDspPrefs()
 
         engine.onControlResponse = { json ->
@@ -274,7 +277,7 @@ class MainActivity : Activity() {
         }
         drawerBox.addView(dTitle)
         drawerRows = ArrayList()
-        for (i in 0 until 15) {
+        for (i in 0 until 16) {
             val row = TextView(this).apply {
                 textSize = 13.5f
                 setPadding(16, 4, 16, 4)
@@ -288,7 +291,7 @@ class MainActivity : Activity() {
                 .apply { setMargins(36, 16, 20, 16) }
         )
 
-        // Left-side Live Audio Reactivity & DSP Tuning Sub-Menu (13 rows + live telemetry)
+        // Left-side Live Audio Reactivity & DSP Tuning Sub-Menu (14 rows + live telemetry)
         dspBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(22, 16, 22, 16)
@@ -304,7 +307,7 @@ class MainActivity : Activity() {
         }
         dspBox.addView(dspTitle)
         dspRows = ArrayList()
-        for (i in 0 until 13) {
+        for (i in 0 until 14) {
             val row = TextView(this).apply {
                 textSize = 13.5f
                 setPadding(16, 4, 16, 4)
@@ -467,6 +470,27 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun loadFavorites() {
+        favoriteSet.clear()
+        val raw = prefs.getString("favorite_presets", "") ?: ""
+        for (tok in raw.split(",")) {
+            val idx = tok.trim().toIntOrNull()
+            if (idx != null && idx in VisualizerRenderer.PRESET_NAMES.indices) {
+                favoriteSet.add(idx)
+            }
+        }
+        renderer.favoritePresets = favoriteSet.toSet()
+    }
+
+    private fun toggleFavorite(idx: Int) {
+        val norm = idx.mod(VisualizerRenderer.PRESET_NAMES.size)
+        if (!favoriteSet.add(norm)) {
+            favoriteSet.remove(norm)
+        }
+        prefs.edit().putString("favorite_presets", favoriteSet.sorted().joinToString(",")).apply()
+        renderer.favoritePresets = favoriteSet.toSet()
+    }
+
     private fun loadDspPrefs() {
         val a = engine.analyzer
         dspProfileName = prefs.getString("dsp_profile", "Balanced Vinyl") ?: "Balanced Vinyl"
@@ -480,6 +504,7 @@ class MainActivity : Activity() {
         a.audioTimeScale = prefs.getFloat("dsp_motion", 1.0f).coerceIn(0.0f, 2.0f)
         a.scopeTriggerEnabled = prefs.getBoolean("dsp_trigger", true)
         a.ambientIdleEnabled = prefs.getBoolean("dsp_idle", true)
+        a.rumbleFilterEnabled = prefs.getBoolean("dsp_rumble", true)
         val timbre = prefs.getBoolean("dsp_timbre", true)
         renderer.timbreColorEnabled = timbre
         ledMapper.timbreColorEnabled = timbre
@@ -500,6 +525,7 @@ class MainActivity : Activity() {
             .putBoolean("dsp_trigger", a.scopeTriggerEnabled)
             .putBoolean("dsp_timbre", renderer.timbreColorEnabled)
             .putBoolean("dsp_idle", a.ambientIdleEnabled)
+            .putBoolean("dsp_rumble", a.rumbleFilterEnabled)
             .apply()
     }
 
@@ -570,6 +596,7 @@ class MainActivity : Activity() {
             "Scope Zero-Cross Lock:  ${if (a.scopeTriggerEnabled) "ON" else "OFF"}",
             "Timbre Color Shift:  ${if (renderer.timbreColorEnabled) "ON" else "OFF"}",
             "Vinyl Side-End Idle:  ${if (a.ambientIdleEnabled) "ON" else "OFF"}",
+            "Turntable 28Hz Rumble HPF:  ${if (a.rumbleFilterEnabled) "ON" else "OFF"}",
             "Reset to Balanced Vinyl  [OK]",
         )
         for (i in dspRows.indices) {
@@ -585,10 +612,12 @@ class MainActivity : Activity() {
         val sDot = if (m.snare > 0.25f) "●" else "○"
         val hDot = if (m.hihat > 0.25f) "●" else "○"
         val bpmStr = if (m.bpm > 1f) "${m.bpm.roundToInt()} BPM" else "--- BPM"
+        val noteStr = AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]
+        val hypePct = (m.hype * 100f).roundToInt()
         val idleTag = if (m.idleLevel > 0.25f) " | IDLE" else ""
         dspMeterView.text = String.format(
-            "AGC %.2fx | %s | B %.2f M %.2f H %.2f | K %s S %s H %s%s",
-            a.agcMultiplier, bpmStr, m.bass, m.mid, m.high, kDot, sDot, hDot, idleTag
+            "AGC %.2fx | %s | Key %s | Hype %d%% | K %s S %s H %s%s",
+            a.agcMultiplier, bpmStr, noteStr, hypePct, kDot, sDot, hDot, idleTag
         )
     }
 
@@ -656,11 +685,16 @@ class MainActivity : Activity() {
                 a.ambientIdleEnabled = !a.ambientIdleEnabled
                 saveDspPrefs()
             }
-            12 -> if (dir == 0) {
+            12 -> {
+                a.rumbleFilterEnabled = !a.rumbleFilterEnabled
+                saveDspPrefs()
+            }
+            13 -> if (dir == 0) {
                 a.scopeTriggerEnabled = true
                 renderer.timbreColorEnabled = true
                 ledMapper.timbreColorEnabled = true
                 a.ambientIdleEnabled = true
+                a.rumbleFilterEnabled = true
                 applyDspProfile(defProf)
             }
         }
@@ -722,13 +756,17 @@ class MainActivity : Activity() {
         }
         val ledSuffix = if (engine.isUsbConnected) "" else " (USB needed)"
         val ovName = VisualizerRenderer.OVERLAY_NAMES[renderer.overlayMode.coerceIn(0, VisualizerRenderer.OVERLAY_NAMES.lastIndex)]
+        val ledPatName = LedColorMapper.PATTERN_NAMES[ledMapper.patternIndex.coerceIn(0, LedColorMapper.PATTERN_NAMES.lastIndex)]
+        val curPresetNorm = renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)
+        val favStar = if (curPresetNorm in favoriteSet) " ★" else ""
         val cycleName = when (renderer.autoCycleMode) {
-            1 -> "Beat-Synced"
-            2 -> "Fixed 20s"
+            1 -> "Beat-Synced (All)"
+            2 -> "Fixed 20s (All)"
+            3 -> "Beat-Synced (${favoriteSet.size} ★ Favs)"
             else -> "OFF"
         }
         val labels = listOf(
-            "Visualizer [${renderer.presetIndex + 1}/${VisualizerRenderer.PRESET_NAMES.size}]:  $pName",
+            "Visualizer [${curPresetNorm + 1}/${VisualizerRenderer.PRESET_NAMES.size}]$favStar:  $pName  [OK ★]",
             "MilkDrop .milk Sub-Preset:  $pmLabel",
             "Color Palette [${renderer.paletteIndex + 1}/${ColorPalette.PALETTES.size}]:  $palName",
             "Foreground Overlay:  $ovName",
@@ -736,6 +774,7 @@ class MainActivity : Activity() {
             "A/V Sync Offset:  $syncStr",
             "Audio Reactivity & DSP:  $dspProfileName  [OK]",
             "LED Strip Mode:  $ledModeName$ledSuffix",
+            "LED Strip Pattern:  $ledPatName",
             "LED Brightness:  $piLedBrightness / 255$ledSuffix",
             "LED Count:  $piLedCount LEDs$ledSuffix",
             "Raspberry Pi Wi-Fi:  $wifiDetail",
@@ -758,9 +797,13 @@ class MainActivity : Activity() {
         val step = if (dir == 0) 1 else dir
         when (drawerSelected) {
             0 -> {
-                val n = VisualizerRenderer.PRESET_NAMES.size
-                renderer.presetIndex = (renderer.presetIndex + step + n) % n
-                prefs.edit().putInt("preset_idx", renderer.presetIndex).apply()
+                if (dir == 0) {
+                    toggleFavorite(renderer.presetIndex)
+                } else {
+                    val n = VisualizerRenderer.PRESET_NAMES.size
+                    renderer.presetIndex = (renderer.presetIndex + step + n) % n
+                    prefs.edit().putInt("preset_idx", renderer.presetIndex).apply()
+                }
             }
             1 -> {
                 projectM.stepPreset(step)
@@ -797,37 +840,42 @@ class MainActivity : Activity() {
                 sendLedConfigToPi()
             }
             8 -> {
+                val n = LedColorMapper.PATTERN_NAMES.size
+                ledMapper.patternIndex = (ledMapper.patternIndex + step + n) % n
+                prefs.edit().putInt("led_pattern", ledMapper.patternIndex).apply()
+            }
+            9 -> {
                 val delta = if (dir == 0) 15 else dir * 15
                 piLedBrightness = (piLedBrightness + delta).coerceIn(0, 255)
                 sendLedConfigToPi()
             }
-            9 -> {
+            10 -> {
                 val delta = if (dir == 0) 10 else dir * 10
                 val nextCount = (piLedCount + delta).coerceIn(10, 300)
                 piLedCount = nextCount
                 ledMapper.setLedCount(nextCount)
                 sendLedConfigToPi()
             }
-            10 -> {
+            11 -> {
                 val order = listOf("auto", "on", "off")
                 val cur = order.indexOf(piWifiMode).coerceAtLeast(0)
                 val next = order[(cur + step + order.size) % order.size]
                 piWifiMode = next
                 engine.sendControlCommand("WIFI:${next.uppercase()}")
             }
-            11 -> if (dir == 0) {
+            12 -> if (dir == 0) {
                 closeDrawer()
                 openWizard()
                 return
             }
-            12 -> {
+            13 -> {
                 engine.cycleMode()
             }
-            13 -> {
-                renderer.autoCycleMode = (renderer.autoCycleMode + step + 3) % 3
+            14 -> {
+                renderer.autoCycleMode = (renderer.autoCycleMode + step + 4) % 4
                 prefs.edit().putInt("auto_cycle_mode", renderer.autoCycleMode).apply()
             }
-            14 -> if (dir == 0) {
+            15 -> if (dir == 0) {
                 closeDrawer()
                 triggerBenchmark()
                 return
@@ -949,8 +997,8 @@ class MainActivity : Activity() {
         super.dump(prefix, fd, writer, args)
         val a = engine.analyzer
         val m = a.latestSnapshot().metrics
-        writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} ov=${renderer.overlayMode} cycle=${renderer.autoCycleMode} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive}")
-        writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} timbre=${renderer.timbreColorEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) bpm=${String.format("%.1f", m.bpm)}")
+        writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} ov=${renderer.overlayMode} cycle=${renderer.autoCycleMode} ledPat=${ledMapper.patternIndex} favs=${favoriteSet.size} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive}")
+        writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} timbre=${renderer.timbreColorEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) rumble=${a.rumbleFilterEnabled} bpm=${String.format("%.1f", m.bpm)} key=${AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]} hype=${String.format("%.2f", m.hype)}")
         writer.println("${prefix}VinylVizPi: $piSummary")
         if (renderer.isBenchmarking) {
             writer.println("${prefix}VinylVizBench: RUNNING")
@@ -967,11 +1015,12 @@ class MainActivity : Activity() {
     }
 
     private fun updateHudText() {
-        val pName = VisualizerRenderer.PRESET_NAMES[renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)]
+        val normIdx = renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)
+        val pName = VisualizerRenderer.PRESET_NAMES[normIdx] + if (normIdx in favoriteSet) " ★" else ""
         val palName = ColorPalette.PALETTES[renderer.paletteIndex.mod(ColorPalette.PALETTES.size)].name
         val gainStr = String.format("%.1fx", engine.analyzer.gain) + if (engine.analyzer.autoGainEnabled) " (AGC)" else ""
-        val bpm = engine.analyzer.latestSnapshot().metrics.bpm
-        val bpmStr = if (bpm > 1f) "  •  ${bpm.roundToInt()} BPM" else ""
+        val m = engine.analyzer.latestSnapshot().metrics
+        val bpmStr = if (m.bpm > 1f) "  •  ${m.bpm.roundToInt()} BPM" else ""
         val fpsStr = String.format("%.0f", renderer.currentFps)
         hudView.text =
             "VinylViz  •  $pName  ($fpsStr fps$bpmStr)\n" +

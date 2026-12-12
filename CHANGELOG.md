@@ -2,6 +2,18 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [3.5.0] - 2026-12-12
+### Added
+- **4 New Iconic Visualizers (27 Total Presets, `#23–#26`):**
+  - *WhiteCap: 3D Ridge Terrain* (16-slice back-to-front occluded perspective ridge over `specHistTex`).
+  - *G-Force: FlowField Ribbon* (curl-field fluid persistence trails + dual-pass harmonic waveform ribbon).
+  - *Cymatics: Chladni Plate* (acoustic standing-wave nodal sand patterns driven by spectral centroid, chord hue, and kick impacts).
+  - *Vinyl: 33⅓ RPM Platter* (spinning micro-groove LP with anisotropic sheen, 48 platter strobe dots, chord-tinted label, pivoting tonearm + pulsing stylus, and outer spectrum halo).
+- **28 Hz Turntable Rumble HPF (`AudioAnalyzer.kt`):** Click-free 2nd-order Butterworth high-pass filter on the analyzer DSP path (leaving HDMI playback untouched) so sub-audible warped-LP/motor thumps (`< 28 Hz`) never trigger false bass or kick spikes. Toggleable in the DSP sub-menu.
+- **12-Note Chromagram & Verse/Chorus Hype Envelope:** Folds FFT energy (`47 Hz – 6 kHz`) into musical pitch classes (`C–B`), publishing dominant musical key, circular `chromaHue`, and a `1.8s` vs. `16s` energy **Hype %** envelope (`uMood`) in the DSP telemetry footer and shaders.
+- **5 WLED/LedFx-Style WS2812B LED Patterns (`LedColorMapper.kt`):** Selectable in Settings: *Center Spectrum*, *Beat Waterfall*, *Bass + Sparkle*, *Dual Stereo VU*, and *Chord Mood Wash*.
+- **Favorite Presets (`★`) Auto-Cycle:** Press `OK` on the Visualizer row in Settings to star/unstar presets, and choose *Beat-Synced (★ Favs)* in Auto-Cycle.
+
 ## [3.4.0] - 2026-12-12
 ### Added
 - **Rising Zero-Crossing Waveform Trigger (`AudioAnalyzer.kt`):** Hysteresis-armed positive zero-crossing trigger across recent samples stabilizes oscilloscope traces on basslines and vocals while keeping a shared L/R offset so XY stereo Lissajous presets preserve exact phase.

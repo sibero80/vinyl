@@ -64,6 +64,10 @@ class VisualizerRenderer(
             "GLMViz: Waterfall Spectrogram",
             "CRT: Vector Oscilloscope",
             "Onset: Rhythm World",
+            "WhiteCap: 3D Ridge Terrain",
+            "G-Force: FlowField Ribbon",
+            "Cymatics: Chladni Plate",
+            "Vinyl: 33⅓ RPM Platter",
             "MilkDrop Native (projectM)",
         )
     }
@@ -85,6 +89,7 @@ class VisualizerRenderer(
         val uHistRow: Int,
         val uVuData: Int,
         val uOnsets: Int,
+        val uMood: Int,
         val uWarpMode: Int,
         val uWarpZoom: Int,
         val uWarpParam: Int,
@@ -92,7 +97,8 @@ class VisualizerRenderer(
 
     @Volatile var presetIndex = 0
     @Volatile var paletteIndex = 0
-    @Volatile var autoCycleMode = 0 // 0=OFF, 1=Beat-Synced (18-26s), 2=Fixed 20s
+    @Volatile var autoCycleMode = 0 // 0=OFF, 1=Beat-Synced (All), 2=Fixed 20s (All), 3=Beat-Synced (Favorites)
+    @Volatile var favoritePresets: Set<Int> = emptySet()
     var autoCycle: Boolean
         get() = autoCycleMode != 0
         set(value) {
@@ -460,6 +466,7 @@ class VisualizerRenderer(
                     uHistRow = GLES30.glGetUniformLocation(p, "uHistRow"),
                     uVuData = GLES30.glGetUniformLocation(p, "uVuData"),
                     uOnsets = GLES30.glGetUniformLocation(p, "uOnsets"),
+                    uMood = GLES30.glGetUniformLocation(p, "uMood"),
                     uWarpMode = GLES30.glGetUniformLocation(p, "uWarpMode"),
                     uWarpZoom = GLES30.glGetUniformLocation(p, "uWarpZoom"),
                     uWarpParam = GLES30.glGetUniformLocation(p, "uWarpParam"),
@@ -681,14 +688,24 @@ class VisualizerRenderer(
         val nowMs = System.currentTimeMillis()
         if (!isBenchmarking && autoCycleMode != 0) {
             val elapsedMs = nowMs - lastCycleMs
+            val beatReady = (elapsedMs >= 18_000L && (metrics.kick > 0.55f || metrics.beat > 0.68f)) ||
+                (elapsedMs >= 20_000L && metrics.rms < 0.05f) ||
+                elapsedMs >= 26_000L
             val shouldAdvance = when (autoCycleMode) {
-                1 -> (elapsedMs >= 18_000L && (metrics.kick > 0.55f || metrics.beat > 0.68f)) ||
-                    (elapsedMs >= 20_000L && metrics.rms < 0.05f) ||
-                    elapsedMs >= 26_000L
+                1, 3 -> beatReady
                 else -> elapsedMs > 20_000L
             }
             if (shouldAdvance) {
-                if (presetIndex.mod(PRESET_NAMES.size) == PRESET_NAMES.lastIndex && projectM != null && projectM.presetCount > 1) {
+                if (autoCycleMode == 3 && favoritePresets.isNotEmpty()) {
+                    val sorted = favoritePresets.filter { it in PRESET_NAMES.indices }.sorted()
+                    if (sorted.isNotEmpty()) {
+                        val nextFav = sorted.firstOrNull { it > presetIndex } ?: sorted.first()
+                        if (nextFav == PRESET_NAMES.lastIndex && projectM != null && projectM.presetCount > 1) {
+                            projectM.stepPreset(1)
+                        }
+                        presetIndex = nextFav
+                    }
+                } else if (presetIndex.mod(PRESET_NAMES.size) == PRESET_NAMES.lastIndex && projectM != null && projectM.presetCount > 1) {
                     projectM.stepPreset(1)
                 } else {
                     presetIndex = (presetIndex + 1) % PRESET_NAMES.size
@@ -847,15 +864,16 @@ class VisualizerRenderer(
         if (locs.uHistRow >= 0) GLES30.glUniform1f(locs.uHistRow, histRow.toFloat() / HIST_ROWS.toFloat())
         if (locs.uVuData >= 0) GLES30.glUniform4f(locs.uVuData, metrics.rmsL, metrics.rmsR, metrics.peakL, metrics.peakR)
         if (locs.uOnsets >= 0) GLES30.glUniform4f(locs.uOnsets, metrics.kick, metrics.snare, metrics.hihat, metrics.corr)
+        if (locs.uMood >= 0) GLES30.glUniform4f(locs.uMood, metrics.centroid, metrics.flatness, metrics.hype, metrics.chromaHue)
 
         val warpMode = when (shaderIdx) {
             0 -> 0
-            1, 6, 10, 12, 18, 21 -> 1
+            1, 6, 10, 12, 18, 21, 24 -> 1
             2, 11 -> 2
             3 -> 3
             4 -> 4
-            5, 13, 20 -> 5
-            7 -> 7
+            5, 13, 20, 22, 25 -> 5
+            7, 23 -> 7
             8 -> 8
             15, 16 -> 15
             else -> 9
@@ -867,6 +885,7 @@ class VisualizerRenderer(
             12 -> 0.96f
             18 -> 0.988f - 0.014f * metrics.beat
             21 -> 0.968f - 0.024f * metrics.kick
+            24 -> 0.992f - 0.012f * metrics.beat
             2 -> -0.002f
             11 -> 0.008f
             9 -> 0.972f - 0.015f * metrics.beat
@@ -898,7 +917,7 @@ class VisualizerRenderer(
         blitFboToScreen(targetFbo, targetTex, activeFboWidth, activeFboHeight, smoothMix, ambientDim, tintR, tintG, tintB)
         val t3Ns = System.nanoTime()
 
-        if (activePreset == 5 || activePreset == 9 || activePreset == 17) {
+        if (activePreset == 5 || activePreset == 9 || activePreset == 17 || activePreset == 23) {
             drawLineOverlay(activePreset, pal, tSec, metrics, texBytes)
         } else if (activePreset == 14 && supportsCompute && particleSsbo != 0) {
             drawComputeParticles(pal, metrics)
@@ -990,6 +1009,18 @@ class VisualizerRenderer(
                 val mid = (wl + wr) * 0.707f
                 lineArr[i * 2] = (-0.49f + side * 0.34f * aspect).coerceIn(-0.91f, -0.07f)
                 lineArr[i * 2 + 1] = (0.38f + mid * 0.34f).coerceIn(-0.08f, 0.84f)
+            }
+        } else if (preset == 23) {
+            // G-Force harmonic waveform ribbon across vertical center
+            count = 128
+            for (i in 0 until count) {
+                val frac = i.toFloat() / (count - 1)
+                val xIdx = (i * (AudioAnalyzer.TEX_WIDTH - 1)) / (count - 1)
+                val xIdxR = ((i * 3 / 2) % count) * (AudioAnalyzer.TEX_WIDTH - 1) / (count - 1)
+                val wl = ((tex[AudioAnalyzer.TEX_WIDTH + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+                val wr = ((tex[AudioAnalyzer.TEX_WIDTH * 2 + xIdxR].toInt() and 0xFF) / 127.5f) - 1f
+                lineArr[i * 2] = -0.94f + frac * 1.88f
+                lineArr[i * 2 + 1] = (0.34f * wl + 0.14f * wr * sin(frac * 6.28318f + tSec)).coerceIn(-0.85f, 0.85f)
             }
         } else {
             count = 96
@@ -1278,7 +1309,7 @@ class VisualizerRenderer(
         lastLutPalIdx = palIdx
 
         val wrapRepeat = !pal.useOverride && when (preset) {
-            2, 3, 4, 5, 11, 15, 16, 17, 18, 19, 20, 21 -> false
+            2, 3, 4, 5, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25 -> false
             else -> true
         }
 
@@ -1426,6 +1457,58 @@ class VisualizerRenderer(
                             r = 0.06f + (1.00f - 0.06f) * u
                             g = 0.90f + (0.92f - 0.90f) * u
                             b = 1.00f + (0.48f - 1.00f) * u
+                        }
+                    }
+                    22 -> { // WhiteCap 3D Ridge: deep indigo -> electric cyan -> ice white
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.14f + (0.16f - 0.14f) * u
+                            g = 0.12f + (0.82f - 0.12f) * u
+                            b = 0.45f + (1.00f - 0.45f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.16f + (0.96f - 0.16f) * u
+                            g = 0.82f + (0.98f - 0.82f) * u
+                            b = 1.00f
+                        }
+                    }
+                    23 -> { // G-Force FlowField: sapphire -> coral magenta -> bright gold
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.08f + (0.95f - 0.08f) * u
+                            g = 0.36f + (0.28f - 0.36f) * u
+                            b = 0.98f + (0.68f - 0.98f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.95f + (1.00f - 0.95f) * u
+                            g = 0.28f + (0.90f - 0.28f) * u
+                            b = 0.68f + (0.42f - 0.68f) * u
+                        }
+                    }
+                    24 -> { // Cymatics Chladni: bronze -> warm gold -> ivory
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.42f + (0.92f - 0.42f) * u
+                            g = 0.22f + (0.68f - 0.22f) * u
+                            b = 0.08f + (0.24f - 0.08f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.92f + (1.00f - 0.92f) * u
+                            g = 0.68f + (0.96f - 0.68f) * u
+                            b = 0.24f + (0.82f - 0.24f) * u
+                        }
+                    }
+                    25 -> { // Vinyl 33 1/3 RPM Platter: warm amber -> crimson -> cream
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.72f + (0.96f - 0.72f) * u
+                            g = 0.16f + (0.58f - 0.16f) * u
+                            b = 0.12f + (0.18f - 0.12f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.96f + (1.00f - 0.96f) * u
+                            g = 0.58f + (0.92f - 0.58f) * u
+                            b = 0.18f + (0.74f - 0.18f) * u
                         }
                     }
                     else -> { // HSV rainbow for GL_REPEAT LUT lookups
@@ -2508,6 +2591,154 @@ void main() {
     vec3 prev = texture(uPrev, vPrevUv).rgb * 0.72;
     vec3 ink = kickCol * (kickWave + kickCore) + snareCol * snareRing + hatCol * spark;
     vec3 col = max(prev * 0.92, vec3(0.015, 0.012, 0.035)) + ink * 0.80;
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 22: WhiteCap 3D Ridge Terrain (Joy Division / WhiteCap scrolling perspective spectrogram ridge)
+    COMMON_HEADER + """
+uniform vec4 uMood;
+void main() {
+    float skyGrad = smoothstep(0.08, 0.90, vUv.y);
+    vec3 col = mix(vec3(0.012, 0.014, 0.032), palCol(fract(uMood.w + 0.12), 0.15, 0.22 * (0.6 + 0.8 * uMood.z)), skyGrad * 0.45);
+    float dusk = exp(-abs(vUv.y - 0.74) * 14.0) * (0.25 + 0.55 * uBass);
+    col += palCol(uMood.w, 0.65, 0.42) * dusk;
+
+    // 16 back-to-front perspective slices with hidden-line occlusion
+    for (int i = 15; i >= 0; i--) {
+        float z = float(i) / 15.0;
+        float halfW = mix(0.47, 0.24, z);
+        float dx = (vUv.x - 0.5) / halfW;
+        if (abs(dx) <= 1.0) {
+            float sx = dx * 0.5 + 0.5;
+            float rowY = fract(uHistRow - (1.0 + float(i) * 4.5) / 128.0);
+            float amp = texture(uSpecHist, vec2(sx, rowY)).r;
+            float taper = sin(sx * 3.14159);
+            float baseY = mix(0.14, 0.72, z);
+            float ridgeY = baseY + amp * taper * mix(0.24, 0.10, z) * (0.80 + 0.40 * uMood.z);
+            if (vUv.y < ridgeY) {
+                col = vec3(0.014, 0.014, 0.032) * (1.0 - 0.35 * z);
+            }
+            float edge = smoothstep(0.012, 0.0, abs(vUv.y - ridgeY));
+            vec3 lineCol = palCol(fract(uMood.w + z * 0.35), clamp(amp + 0.15, 0.0, 1.0), 0.60 + 0.90 * amp);
+            col += lineCol * edge * (1.15 - 0.35 * z);
+        }
+    }
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 23: G-Force FlowField Ribbon (SoundSpectrum G-Force curl fluid trails + harmonic ribbons)
+    COMMON_HEADER + """
+uniform vec4 uMood;
+void main() {
+    vec3 prev = texture(uPrev, vPrevUv).rgb * 0.935;
+    float w1 = 0.22 * waveL(vUv.x) + 0.12 * waveR(fract(vUv.x * 1.5));
+    float d1 = abs(vUv.y - 0.5 - w1);
+    float glow1 = (0.0042 / (d1 + 0.0028)) * (0.45 + 0.75 * uMood.z);
+
+    float w2 = 0.16 * sin(vUv.x * 12.566 + uTime * 2.0) * (0.35 + uBass) * waveL(vUv.x);
+    float d2 = abs(vUv.y - 0.5 - w2);
+    float glow2 = 0.0026 / (d2 + 0.0030);
+
+    float flowMag = clamp(length(vFlow) * 0.75, 0.0, 1.0);
+    float spec = fft(vUv.x);
+    vec3 c1 = palCol(fract(uMood.w + vUv.x * 0.28 + uTime * 0.04), clamp(spec + 0.25, 0.0, 1.0), 1.0);
+    vec3 c2 = palCol(fract(uMood.w + 0.45 + flowMag * 0.3), flowMag, 0.85);
+    vec3 col = prev * 0.98 + c1 * glow1 + c2 * (glow2 * 0.75 + flowMag * 0.055 * (0.4 + uBeat));
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 24: Cymatics Chladni Plate (Standing-wave acoustic nodal sand patterns)
+    COMMON_HEADER + """
+uniform vec4 uMood;
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = length(p);
+    float plateR = 0.46;
+    vec3 prev = texture(uPrev, vPrevUv).rgb * 0.86;
+
+    float px = p.x * 6.9115;
+    float py = p.y * 6.9115;
+    float n = 2.0 + floor(uMood.x * 4.5 + 0.5) + 0.30 * sin(uTime * 0.32);
+    float m = 5.0 + floor(uMood.w * 5.0) + 0.30 * cos(uTime * 0.26);
+    float c1 = cos(n * px) * cos(m * py) - cos(m * px) * cos(n * py);
+    float nodal = smoothstep(0.18 + 0.11 * uOnsets.x, 0.0, abs(c1));
+
+    // FP16-safe micro sand grain modulation
+    vec2 gCell = floor(vUv * 180.0);
+    vec2 gh = fract(gCell * vec2(0.1031, 0.1371));
+    gh += dot(gh, gh.yx + 1.919);
+    float grain = 0.65 + 0.55 * fract((gh.x + gh.y) * gh.x);
+
+    float plateMask = smoothstep(plateR + 0.008, plateR - 0.008, r);
+    float rimGlow = smoothstep(0.012, 0.0, abs(r - plateR)) * (0.45 + 0.75 * uBeat);
+    float centerPulse = exp(-r * 8.0) * (0.25 + 0.85 * uOnsets.x);
+
+    vec3 sandCol = palCol(fract(uMood.w + 0.10), clamp(nodal * 0.8 + uMood.z * 0.2, 0.0, 1.0), 1.0);
+    vec3 rimCol = palCol(fract(uMood.w + 0.55), 0.75, 1.0);
+    vec3 ink = sandCol * nodal * grain * plateMask * (0.55 + 0.75 * uMood.z + 0.45 * uOnsets.z)
+             + rimCol * (rimGlow + centerPulse * 0.35);
+    vec3 col = max(prev * 0.90, vec3(0.015, 0.012, 0.018)) + ink;
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 25: Vinyl 33 1/3 RPM Platter (Audiophile rotating LP with anisotropic sheen, grooves & tonearm)
+    COMMON_HEADER + """
+uniform vec4 uMood;
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = length(p);
+    float ang = atan(p.y, p.x);
+    float rot = ang - uTime * 3.49066;
+
+    // Outer background + circular frequency halo outside platter
+    float aNorm = abs(fract(ang / 6.28318 + 0.5) * 2.0 - 1.0);
+    float outerSpec = fft(aNorm * 0.85);
+    float halo = exp(-max(0.0, r - 0.455) * 18.0) * (0.22 + 0.95 * outerSpec) * step(0.445, r);
+    vec3 col = vec3(0.015, 0.015, 0.024) + palCol(fract(uMood.w), outerSpec, 0.85) * halo;
+
+    // Brushed aluminum platter rim with spinning 33 1/3 RPM strobe dots
+    if (r >= 0.418 && r <= 0.455) {
+        float strobe = smoothstep(0.2, 0.6, sin(rot * 48.0)) * smoothstep(0.010, 0.004, abs(r - 0.436));
+        col = vec3(0.22, 0.24, 0.28) + palCol(fract(uMood.w + 0.08), 0.8, 0.75) * strobe;
+    }
+
+    // Vinyl micro-groove zone
+    if (r >= 0.135 && r < 0.418) {
+        float waveD = waveL(clamp((r - 0.135) / 0.283, 0.0, 1.0)) * 0.06;
+        float grooves = 0.5 + 0.5 * sin((r + waveD) * 420.0 + sin(rot * 2.0) * 0.6);
+        float sheen = abs(sin(ang * 2.0 + 0.68));
+        float spec = sheen * sheen * sheen * sheen;
+        vec3 baseVinyl = vec3(0.035, 0.036, 0.044) + vec3(0.030, 0.032, 0.042) * grooves;
+        vec3 hiCol = palCol(fract(uMood.w + 0.15), clamp(spec, 0.0, 1.0), 0.42 + 0.38 * uBass);
+        col = baseVinyl + hiCol * spec * (0.55 + 0.45 * grooves);
+    }
+
+    // Center record label + spindle
+    if (r < 0.135) {
+        vec3 lblCol = palCol(fract(uMood.w + sin(rot) * 0.04), clamp(0.45 + 0.35 * sin(rot), 0.0, 1.0), 0.78 + 0.22 * uBeat);
+        float ring = smoothstep(0.005, 0.0, abs(r - 0.105)) + smoothstep(0.004, 0.0, abs(r - 0.055));
+        float spinMark = smoothstep(0.82, 0.95, cos(rot)) * smoothstep(0.025, 0.0, abs(r - 0.080));
+        col = lblCol * (0.65 + 0.25 * ring) + vec3(0.95, 0.90, 0.80) * spinMark * 0.45;
+        if (r < 0.015) {
+            col = vec3(0.78, 0.80, 0.84) * (1.0 - r * 28.0);
+        }
+    }
+
+    // Analytical pivoting tonearm + stylus glow
+    vec2 pivot = vec2(0.49, 0.33);
+    vec2 head = vec2(0.25, -0.05 + 0.02 * sin(uTime * 0.4));
+    vec2 pa = p - pivot;
+    vec2 ba = head - pivot;
+    float tArm = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    float dArm = length(pa - ba * tArm);
+    if (dArm < 0.009) {
+        col = vec3(0.62, 0.64, 0.70) * (1.0 - dArm * 65.0);
+    }
+    float pivotCap = smoothstep(0.048, 0.042, length(p - pivot));
+    col = mix(col, vec3(0.32, 0.34, 0.40), pivotCap);
+    float stylusGlow = exp(-length(p - head) * 48.0) * (0.55 + 0.85 * uOnsets.x);
+    col += palCol(0.08, 0.9, 1.2) * stylusGlow;
+
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """
