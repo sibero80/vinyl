@@ -103,6 +103,8 @@ class LedColorMapper(initialLedCount: Int = 60) {
             23 -> 0.62f // G-Force FlowField Ribbon
             24 -> 0.11f // Cymatics Chladni Plate
             25 -> 0.06f // Vinyl 33 1/3 RPM Platter
+            26 -> 0.58f // Stem Melody Constellation
+            27 -> 0.78f // Stem 4-Instrument Stage
             else -> 0.85f // MilkDrop Native .milk (projectM)
         }
 

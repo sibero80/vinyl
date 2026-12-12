@@ -40,7 +40,7 @@ class VisualizerRenderer(
         private const val MESH_INDEX_COUNT = MESH_COLS * MESH_ROWS * 6
         private const val PM_FBO_W = 1024
         private const val PM_FBO_H = 576
-        val OVERLAY_NAMES = listOf("Off", "Triggered Scope", "Bottom Spectrum", "Corner VU+Scope")
+        val OVERLAY_NAMES = listOf("Off", "Triggered Scope", "Bottom Spectrum", "Corner VU+Scope", "Melody + Stem HUD")
         val PRESET_NAMES = listOf(
             "MilkDrop: Plasma Warp",
             "WMP: Alchemy Nebula",
@@ -68,6 +68,8 @@ class VisualizerRenderer(
             "G-Force: FlowField Ribbon",
             "Cymatics: Chladni Plate",
             "Vinyl: 33⅓ RPM Platter",
+            "Stem: Melody Constellation",
+            "Stem: 4-Instrument Stage",
             "MilkDrop Native (projectM)",
         )
     }
@@ -90,6 +92,7 @@ class VisualizerRenderer(
         val uVuData: Int,
         val uOnsets: Int,
         val uMood: Int,
+        val uMelody: Int,
         val uWarpMode: Int,
         val uWarpZoom: Int,
         val uWarpParam: Int,
@@ -201,6 +204,9 @@ class VisualizerRenderer(
     private var histRow = 0
     private var lastLutPreset = -1
     private var lastLutPalIdx = -1
+    private val melHistPitch = FloatArray(64) { 0.5f }
+    private val melHistStr = FloatArray(64)
+    private var melHistIdx = 0
 
     private val fboIds = IntArray(3)
     private val fboTex = IntArray(3)
@@ -467,6 +473,7 @@ class VisualizerRenderer(
                     uVuData = GLES30.glGetUniformLocation(p, "uVuData"),
                     uOnsets = GLES30.glGetUniformLocation(p, "uOnsets"),
                     uMood = GLES30.glGetUniformLocation(p, "uMood"),
+                    uMelody = GLES30.glGetUniformLocation(p, "uMelody"),
                     uWarpMode = GLES30.glGetUniformLocation(p, "uWarpMode"),
                     uWarpZoom = GLES30.glGetUniformLocation(p, "uWarpZoom"),
                     uWarpParam = GLES30.glGetUniformLocation(p, "uWarpParam"),
@@ -685,6 +692,10 @@ class VisualizerRenderer(
         val metrics = snap.metrics
         val texBytes = snap.textureBytes
 
+        melHistPitch[melHistIdx] = metrics.melodyPitch
+        melHistStr[melHistIdx] = metrics.melodyStrength
+        melHistIdx = (melHistIdx + 1) and 63
+
         val nowMs = System.currentTimeMillis()
         if (!isBenchmarking && autoCycleMode != 0) {
             val elapsedMs = nowMs - lastCycleMs
@@ -817,7 +828,7 @@ class VisualizerRenderer(
                 GLES30.glDisable(GLES30.GL_DEPTH_TEST)
                 GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
                 blitFboToScreen(pmFbo, pmTex, PM_FBO_W, PM_FBO_H, smoothMix, ambientDim, tintR, tintG, tintB)
-                if (overlayMode in 1..3 && !isBenchmarking) {
+                if (overlayMode in 1..4 && !isBenchmarking) {
                     drawForegroundOverlay(overlayMode, pal, metrics, snap.bands64, texBytes, ambientDim)
                 }
             }
@@ -865,10 +876,11 @@ class VisualizerRenderer(
         if (locs.uVuData >= 0) GLES30.glUniform4f(locs.uVuData, metrics.rmsL, metrics.rmsR, metrics.peakL, metrics.peakR)
         if (locs.uOnsets >= 0) GLES30.glUniform4f(locs.uOnsets, metrics.kick, metrics.snare, metrics.hihat, metrics.corr)
         if (locs.uMood >= 0) GLES30.glUniform4f(locs.uMood, metrics.centroid, metrics.flatness, metrics.hype, metrics.chromaHue)
+        if (locs.uMelody >= 0) GLES30.glUniform4f(locs.uMelody, metrics.melodyPitch, metrics.melodyStrength, metrics.melodyOnset, metrics.melodyPan)
 
         val warpMode = when (shaderIdx) {
             0 -> 0
-            1, 6, 10, 12, 18, 21, 24 -> 1
+            1, 6, 10, 12, 18, 21, 24, 26, 27 -> 1
             2, 11 -> 2
             3 -> 3
             4 -> 4
@@ -879,24 +891,26 @@ class VisualizerRenderer(
             else -> 9
         }
         val warpZoom = when (shaderIdx) {
-            1 -> 0.985f
-            6 -> 0.97f
-            10 -> 0.965f
-            12 -> 0.96f
-            18 -> 0.988f - 0.014f * metrics.beat
-            21 -> 0.968f - 0.024f * metrics.kick
-            24 -> 0.992f - 0.012f * metrics.beat
-            2 -> -0.002f
-            11 -> 0.008f
-            9 -> 0.972f - 0.015f * metrics.beat
-            14 -> 0.985f - 0.01f * metrics.beat
-            16 -> 1.25f + 0.55f * sin(tSec * 0.45f) - 0.35f * metrics.bass
+            1 -> 0.985f - 0.030f * metrics.kick
+            6 -> 0.970f - 0.032f * metrics.kick
+            10 -> 0.965f - 0.032f * metrics.kick
+            12 -> 0.960f - 0.036f * metrics.kick
+            18 -> 0.988f - 0.032f * metrics.kick
+            21 -> 0.968f - 0.038f * metrics.kick
+            24 -> 0.992f - 0.028f * metrics.kick
+            26 -> 0.978f - 0.032f * metrics.kick
+            27 -> 0.980f - 0.030f * metrics.kick
+            2 -> -0.002f - 0.006f * metrics.kick
+            11 -> 0.008f + 0.006f * metrics.kick
+            9 -> 0.972f - 0.026f * metrics.kick
+            14 -> 0.985f - 0.024f * metrics.kick
+            16 -> 1.25f + 0.55f * sin(tSec * 0.45f) - 0.42f * metrics.kick
             else -> 1f
         }
         val warpParam = when (shaderIdx) {
-            9 -> 0.012f * sin(tSec * 0.5f)
-            14 -> 0.015f * (0.5f + metrics.bass)
-            15 -> 0.25f * sin(tSec * 0.42f) + 0.12f * (metrics.mid - metrics.bass)
+            9 -> 0.012f * sin(tSec * 0.5f) + 0.022f * metrics.snare
+            14 -> 0.015f * (0.5f + metrics.bass) + 0.022f * metrics.snare
+            15 -> 0.25f * sin(tSec * 0.42f) + 0.14f * (metrics.mid - metrics.bass) + 0.06f * metrics.snare
             16 -> 0.35f * sin(tSec * 0.35f) + 0.20f * (metrics.high - metrics.bass)
             else -> 0f
         }
@@ -917,12 +931,12 @@ class VisualizerRenderer(
         blitFboToScreen(targetFbo, targetTex, activeFboWidth, activeFboHeight, smoothMix, ambientDim, tintR, tintG, tintB)
         val t3Ns = System.nanoTime()
 
-        if (activePreset == 5 || activePreset == 9 || activePreset == 17 || activePreset == 23) {
+        if (activePreset == 5 || activePreset == 9 || activePreset == 17 || activePreset == 23 || activePreset == 27) {
             drawLineOverlay(activePreset, pal, tSec, metrics, texBytes)
         } else if (activePreset == 14 && supportsCompute && particleSsbo != 0) {
             drawComputeParticles(pal, metrics)
         }
-        if (overlayMode in 1..3 && !isBenchmarking) {
+        if (overlayMode in 1..4 && !isBenchmarking) {
             drawForegroundOverlay(overlayMode, pal, metrics, snap.bands64, texBytes, ambientDim)
         }
         val t4Ns = System.nanoTime()
@@ -1021,6 +1035,17 @@ class VisualizerRenderer(
                 val wr = ((tex[AudioAnalyzer.TEX_WIDTH * 2 + xIdxR].toInt() and 0xFF) / 127.5f) - 1f
                 lineArr[i * 2] = -0.94f + frac * 1.88f
                 lineArr[i * 2 + 1] = (0.34f * wl + 0.14f * wr * sin(frac * 6.28318f + tSec)).coerceIn(-0.85f, 0.85f)
+            }
+        } else if (preset == 27) {
+            // Live 64-frame scrolling Melody Pitch Contour Ribbon along lower stage
+            count = 64
+            for (i in 0 until count) {
+                val idx = (melHistIdx + i) and 63
+                val frac = i.toFloat() / (count - 1)
+                val p = melHistPitch[idx]
+                val s = melHistStr[idx]
+                lineArr[i * 2] = -0.82f + frac * 1.64f
+                lineArr[i * 2 + 1] = (-0.78f + p * (0.14f + 0.18f * s)).coerceIn(-0.90f, -0.42f)
             }
         } else {
             count = 96
@@ -1253,6 +1278,66 @@ class VisualizerRenderer(
                 GLES30.glUniform4f(lineUCol, glowRgb[0], glowRgb[1], glowRgb[2], 0.92f * ambientDim)
                 GLES30.glDrawArrays(GLES30.GL_LINES, 0, 8)
             }
+            4 -> { // Melody Pitch Contour Ribbon + 4 crisp Stem Pulse Bars (Kick / Snare / Hat / Melody)
+                val baseLines = floatArrayOf(
+                    -0.88f, -0.90f, 0.52f, -0.90f,
+                    0.62f, -0.90f, 0.62f, -0.54f,
+                    0.70f, -0.90f, 0.70f, -0.54f,
+                    0.78f, -0.90f, 0.78f, -0.54f,
+                    0.86f, -0.90f, 0.86f, -0.54f,
+                )
+                overlayBuf.clear()
+                overlayBuf.put(baseLines, 0, baseLines.size)
+                overlayBuf.position(0)
+                GLES30.glEnableVertexAttribArray(lineAPos)
+                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                GLES30.glLineWidth(1.4f)
+                GLES30.glUniform4f(lineUCol, 0.35f, 0.55f, 0.72f, 0.32f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 0, 10)
+
+                // 64-frame pitch-tracking melody ribbon on bottom-left/center
+                val mCount = 64
+                for (i in 0 until mCount) {
+                    val idx = (melHistIdx + i) and 63
+                    val frac = i.toFloat() / (mCount - 1)
+                    val p = melHistPitch[idx]
+                    val s = melHistStr[idx]
+                    overlayArr[i * 2] = -0.88f + frac * 1.40f
+                    overlayArr[i * 2 + 1] = (-0.88f + (0.08f + p * 0.24f) * (0.25f + 0.75f * s)).coerceIn(-0.90f, -0.54f)
+                }
+                overlayBuf.clear()
+                overlayBuf.put(overlayArr, 0, mCount * 2)
+                overlayBuf.position(0)
+                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+
+                val melBoost = (0.65f + 0.65f * metrics.melodyOnset) * ambientDim
+                GLES30.glLineWidth(5.5f)
+                GLES30.glUniform4f(lineUCol, glowRgb[0] * melBoost, glowRgb[1] * melBoost, glowRgb[2] * melBoost, 0.52f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, mCount)
+
+                GLES30.glLineWidth(2.2f)
+                GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], (0.50f + 0.50f * metrics.melodyStrength) * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, mCount)
+
+                // 4 vertical stem bars (Kick, Snare, Hi-Hat, Melody)
+                val hKick = (metrics.kick * 0.36f).coerceIn(0.015f, 0.36f)
+                val hSnare = (metrics.snare * 0.36f).coerceIn(0.015f, 0.36f)
+                val hHat = (metrics.hihat * 0.36f).coerceIn(0.015f, 0.36f)
+                val hMel = (metrics.melodyStrength * 0.36f).coerceIn(0.015f, 0.36f)
+                val stemLines = floatArrayOf(
+                    0.62f, -0.90f, 0.62f, -0.90f + hKick,
+                    0.70f, -0.90f, 0.70f, -0.90f + hSnare,
+                    0.78f, -0.90f, 0.78f, -0.90f + hHat,
+                    0.86f, -0.90f, 0.86f, -0.90f + hMel,
+                )
+                overlayBuf.clear()
+                overlayBuf.put(stemLines, 0, stemLines.size)
+                overlayBuf.position(0)
+                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                GLES30.glLineWidth(7.5f)
+                GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.92f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 0, 8)
+            }
         }
 
         GLES30.glDisableVertexAttribArray(lineAPos)
@@ -1309,7 +1394,7 @@ class VisualizerRenderer(
         lastLutPalIdx = palIdx
 
         val wrapRepeat = !pal.useOverride && when (preset) {
-            2, 3, 4, 5, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25 -> false
+            2, 3, 4, 5, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 -> false
             else -> true
         }
 
@@ -1509,6 +1594,32 @@ class VisualizerRenderer(
                             r = 0.96f + (1.00f - 0.96f) * u
                             g = 0.58f + (0.92f - 0.58f) * u
                             b = 0.18f + (0.74f - 0.18f) * u
+                        }
+                    }
+                    26 -> { // Stem Melody Constellation: midnight violet -> electric cyan -> solar gold
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.24f + (0.08f - 0.24f) * u
+                            g = 0.10f + (0.86f - 0.10f) * u
+                            b = 0.82f + (1.00f - 0.82f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.08f + (1.00f - 0.08f) * u
+                            g = 0.86f + (0.92f - 0.86f) * u
+                            b = 1.00f + (0.42f - 1.00f) * u
+                        }
+                    }
+                    27 -> { // Stem 4-Instrument Stage: crimson kick -> cyan snare -> warm white melody
+                        if (t < 0.5f) {
+                            val u = t * 2f
+                            r = 0.92f + (0.14f - 0.92f) * u
+                            g = 0.16f + (0.88f - 0.16f) * u
+                            b = 0.28f + (1.00f - 0.28f) * u
+                        } else {
+                            val u = (t - 0.5f) * 2f
+                            r = 0.14f + (1.00f - 0.14f) * u
+                            g = 0.88f + (0.96f - 0.88f) * u
+                            b = 1.00f + (0.78f - 1.00f) * u
                         }
                     }
                     else -> { // HSV rainbow for GL_REPEAT LUT lookups
@@ -2739,6 +2850,107 @@ void main() {
     float stylusGlow = exp(-length(p - head) * 48.0) * (0.55 + 0.85 * uOnsets.x);
     col += palCol(0.08, 0.9, 1.2) * stylusGlow;
 
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 26: Stem: Melody Constellation (Pitch/Pan Melody comet + note rings + Kick floor + Snare beams + Hi-Hat sky)
+    COMMON_HEADER + """
+uniform vec4 uMood;
+uniform vec4 uMelody;
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    vec3 prev = texture(uPrev, vPrevUv).rgb * 0.88;
+
+    float kick = uOnsets.x;
+    float snare = uOnsets.y;
+    float hat = uOnsets.z;
+    float melPitch = uMelody.x;
+    float melStr = uMelody.y;
+    float melOnset = uMelody.z;
+    float melPan = uMelody.w;
+
+    // Actor 1 (Kick): Perspective floor grid & bottom sub-bass shockwave
+    float floorY = -0.32 - p.y;
+    float floorMask = step(-0.32, -p.y);
+    float depth = 0.18 / max(0.03, floorY + 0.04);
+    float gridZ = abs(fract(depth - uTime * 1.4 - kick * 0.35) - 0.5);
+    float gridX = abs(fract(p.x * depth * 0.9) - 0.5);
+    float floorLine = smoothstep(0.06, 0.0, min(gridZ, gridX)) * floorMask * exp(-floorY * 2.5);
+    float kickShock = smoothstep(0.025 + 0.02 * kick, 0.0, abs(p.y + 0.32)) * (0.20 + 1.20 * kick);
+    vec3 kickCol = palCol(0.08, 0.25, 1.0) * (floorLine * (0.25 + 1.15 * kick) + kickShock);
+
+    // Actor 2 (Snare): Crisp twin angled neon trusses & center flash
+    float sDist = abs(abs(p.x) - (0.34 + 0.18 * snare));
+    float snareBeam = smoothstep(0.018 + 0.012 * snare, 0.0, sDist) * smoothstep(0.45, 0.05, abs(p.y)) * snare * 1.45;
+    float snareHoriz = smoothstep(0.014, 0.0, abs(p.y - 0.04)) * snare * exp(-abs(p.x) * 1.8) * 1.15;
+    vec3 snareCol = palCol(0.45, 0.58, 1.2) * (snareBeam + snareHoriz);
+
+    // Actor 3 (Hi-Hat): Upper sky FP16-safe glints triggered strictly on hat onsets
+    vec2 cell = floor(p * 20.0 + vec2(uTime * 0.8, 0.0));
+    vec2 hh = fract(cell * vec2(0.1031, 0.1371));
+    hh += dot(hh, hh.yx + 1.919);
+    float star = step(0.86 - 0.14 * hat, fract((hh.x + hh.y) * hh.x));
+    vec2 cf = fract(p * 20.0 + vec2(uTime * 0.8, 0.0)) - 0.5;
+    float skyMask = smoothstep(-0.20, 0.25, p.y);
+    float hatGlint = star * smoothstep(0.24, 0.02, length(cf)) * skyMask * hat * 1.65;
+    vec3 hatCol = palCol(0.72, 0.78, 1.2) * hatGlint;
+
+    // Actor 4 (Main Melody): Glowing comet steered by Pitch (Y) and Stereo Pan (X) + note-attack halo
+    vec2 mPos = vec2(melPan * 0.52, mix(-0.18, 0.36, melPitch));
+    float mDist = length(p - mPos);
+    float cometCore = exp(-mDist * 22.0) * (0.12 + 1.35 * melStr + 0.85 * melOnset);
+    float ringR = 0.035 + 0.16 * (1.0 - melOnset);
+    float noteRing = smoothstep(0.014, 0.0, abs(mDist - ringR)) * melOnset * 1.55;
+    vec3 melCol = palCol(fract(0.82 + melPitch * 0.20), clamp(0.65 + 0.35 * melPitch, 0.0, 1.0), 1.3) * (cometCore + noteRing);
+
+    vec3 col = max(prev * 0.90, vec3(0.012, 0.012, 0.028)) + kickCol + snareCol + hatCol + melCol;
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""",
+    // 27: Stem: 4-Instrument Stage (Kick Reactor + Snare Hex Prism + Melody Orbit Comet + Hi-Hat Crown)
+    COMMON_HEADER + """
+uniform vec4 uMood;
+uniform vec4 uMelody;
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = length(p);
+    float ang = atan(p.y, p.x);
+    vec3 prev = texture(uPrev, vPrevUv).rgb * 0.84;
+
+    float kick = uOnsets.x;
+    float snare = uOnsets.y;
+    float hat = uOnsets.z;
+    float melPitch = uMelody.x;
+    float melStr = uMelody.y;
+    float melOnset = uMelody.z;
+    float melPan = uMelody.w;
+
+    // 1. Sub-Bass Kick Reactor Core + outward pulse ring
+    float core = exp(-r * (14.0 - 6.5 * kick)) * (0.22 + 1.25 * kick);
+    float kickRing = smoothstep(0.016 + 0.014 * kick, 0.0, abs(r - (0.09 + 0.18 * (1.0 - kick)))) * kick * 1.35;
+    vec3 kickCol = palCol(0.06, 0.18, 1.2) * (core + kickRing);
+
+    // 2. Snare Hexagonal Crystal Prism Cage
+    float sAng = ang + uTime * 0.75;
+    float hexR = 0.24 + 0.11 * snare + 0.025 * cos(sAng * 6.0);
+    float snareCage = smoothstep(0.015 + 0.014 * snare, 0.0, abs(r - hexR)) * (0.12 + 1.35 * snare);
+    vec3 snareCol = palCol(0.48, 0.56, 1.2) * snareCage;
+
+    // 3. Hi-Hat Radial Perimeter Crown (24 crisp ticks)
+    float crownTick = smoothstep(0.55, 0.92, cos(ang * 24.0 + uTime * 0.5));
+    float crownBand = smoothstep(0.030, 0.005, abs(r - 0.435));
+    vec3 hatCol = palCol(0.70, 0.74, 1.2) * crownTick * crownBand * (0.08 + 1.50 * hat);
+
+    // 4. Main Melody Orbiting Comet (radius = pitch height, angle = stereo pan)
+    float orbitR = 0.16 + 0.21 * melPitch;
+    float orbitA = melPan * 1.45 + 1.5708 + 0.35 * sin(uTime * 0.55);
+    vec2 mPos = vec2(cos(orbitA), sin(orbitA)) * orbitR;
+    float dMel = length(p - mPos);
+    float melGlow = exp(-dMel * 24.0) * (0.10 + 1.40 * melStr + 0.90 * melOnset);
+    float melBurst = smoothstep(0.013, 0.0, abs(dMel - (0.025 + 0.10 * (1.0 - melOnset)))) * melOnset * 1.45;
+    vec3 melCol = palCol(fract(0.88 + melPitch * 0.15), clamp(0.75 + 0.25 * melPitch, 0.0, 1.0), 1.35) * (melGlow + melBurst);
+
+    vec3 col = max(prev * 0.90, vec3(0.012, 0.013, 0.025)) + kickCol + snareCol + hatCol + melCol;
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """

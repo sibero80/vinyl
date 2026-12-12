@@ -2,6 +2,13 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [3.6.0] - 2026-12-12
+### Added
+- **HPSS + HPS Main Melody Tracker (`AudioAnalyzer.kt`):** Isolates sharp tonal peaks (`187–1922 Hz`) from broadband noise/chords via spectral salience and Harmonic Product Spectrum, outputting `melodyPitch` (`0..1`), `melodyStrength`, `melodyOnset` note triggers, and `melodyPan` (`-1..+1`) via 1-frequency Goertzel stereo tracking (`uMelody`).
+- **High-Contrast Stem Envelopes & Autocorrelation Tempo Lock:** Slowed flux baselines (`1.6s`), added broadband snare weighting, ratio-gated zero-resting hit expansion (`0 → 1` slam), and replaced single-IOI BPM estimation with a 50 Hz autocorrelation comb-filter (`65–176 BPM`) + 4-beat downbeat tracker.
+- **2 New Stem-Choreographed Presets (`#27–#28`, 29 Total):** *Stem: Melody Constellation* (pitch/pan melody comet + note rings + Kick floor grid + Snare neon beams + Hi-Hat sky glints) and *Stem: 4-Instrument Stage* (Kick reactor core + Snare prism cage + Melody orbiting comet & scrolling pitch contour ribbon + Hi-Hat crown), plus stronger Kick/Snare recoil in `VS_WARP`.
+- **Melody + Stem HUD Overlay:** Added a 4th Foreground Overlay option displaying the scrolling 64-frame Melody Pitch Contour alongside live `K / S / H / M` stem pulse meters and `M` dot in DSP telemetry.
+
 ## [3.5.0] - 2026-12-12
 ### Added
 - **4 New Iconic Visualizers (27 Total Presets, `#23–#26`):**

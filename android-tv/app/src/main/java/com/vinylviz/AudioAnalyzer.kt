@@ -59,6 +59,11 @@ class AudioAnalyzer {
     private val binPitchClass = IntArray(SPEC_BINS) { -1 }
     private val chromaRaw = FloatArray(12)
     private val chromaSmooth = FloatArray(12)
+    private val salience = FloatArray(256)
+    private val hpsScores = FloatArray(86)
+    private val ossRing = FloatArray(256)
+    private val ossWork = FloatArray(160)
+    private val acCorr = FloatArray(96)
     private val smoothSpec = FloatArray(TEX_WIDTH)
     private val fallVel = FloatArray(TEX_WIDTH)
     private val displaySpec = FloatArray(TEX_WIDTH)
@@ -127,13 +132,23 @@ class AudioAnalyzer {
     private var shortEnergy = 0.15f
     private var longEnergy = 0.15f
     private var smoothHype = 0.35f
-    private var lastKickNs = 0L
-    private val ioiRing = FloatArray(8)
-    private var ioiCount = 0
-    private var ioiIdx = 0
+    private var ossWrite = 0
+    private var ossFilled = 0
+    private var ossAccumSec = 0f
+    private var ossPeak = 0f
+    private var bpmEvalAccum = 0f
     private var estBpm = 0f
     private var beatPhase = 0f
-    private var bpmHoldSec = 0f
+    private var beatInBar = 0
+    private var curDownbeat = 0f
+    private var smoothMelPitch = 0.5f
+    private var smoothMelStrength = 0f
+    private var curMelOnset = 0f
+    private var smoothMelPan = 0f
+    private var prevMelBin = 24f
+    private var avgHps = 0.5f
+    private var prevRawMelStr = 0f
+    private var lastLockedPitch = 0.5f
     private var holdPeakL = 0f
     private var holdPeakR = 0f
     private var avgKickFlux = 0.005f
@@ -466,6 +481,82 @@ class AudioAnalyzer {
         if (hueDiff < -0.5f) hueDiff += 1f
         smoothChromaHue = ((smoothChromaHue + hueDiff * (1f - exp(-dtSec / 0.7f)) + 1f) % 1f)
 
+        // Real-time HPSS spectral salience + Harmonic Product Spectrum Main Melody tracker (187–1922 Hz)
+        for (b in 6..250) {
+            var envSum = 0f
+            for (k in (b - 6)..(b + 6)) {
+                envSum += mags[k]
+            }
+            salience[b] = max(0f, mags[b] - 1.35f * (envSum / 13f))
+        }
+        var bestBin = 24
+        var bestWeighted = -1f
+        var bestRawHps = 0f
+        for (f in 8..82) {
+            val hps = salience[f] + 0.55f * salience[f * 2] + 0.30f * salience[f * 3]
+            hpsScores[f] = hps
+            val weighted = if (abs(f - prevMelBin) <= 3f) hps * 1.20f else hps
+            if (weighted > bestWeighted) {
+                bestWeighted = weighted
+                bestBin = f
+                bestRawHps = hps
+            }
+        }
+        avgHps += (bestRawHps - avgHps) * (1f - exp(-dtSec / 2.2f))
+        val melDelta = if (bestBin in 9..81) {
+            val lH = hpsScores[bestBin - 1]
+            val cH = hpsScores[bestBin]
+            val rH = hpsScores[bestBin + 1]
+            val den = lH - 2f * cH + rH
+            if (abs(den) > 1e-5f) (0.5f * (lH - rH) / den).coerceIn(-0.5f, 0.5f) else 0f
+        } else 0f
+        val refinedMelBin = bestBin + melDelta
+        val melHz = (refinedMelBin * (SAMPLE_RATE / FFT_SIZE)).coerceIn(180f, 1950f)
+        val rawMelPitch = (ln(melHz.coerceIn(190f, 1600f) / 190f) / ln(1600f / 190f)).coerceIn(0f, 1f)
+        val rawMelStr = if (bestRawHps > 1.8f && rawRms > 0.012f) {
+            ((bestRawHps / (avgHps + 2.5f)) * 0.72f).coerceIn(0f, 1f)
+        } else 0f
+
+        var mHit = 0f
+        if (rawMelStr > 0.25f) {
+            if ((rawMelStr - prevRawMelStr > 0.20f) || abs(rawMelPitch - lastLockedPitch) > 0.032f) {
+                mHit = (0.55f + 0.45f * rawMelStr).coerceIn(0f, 1f)
+                lastLockedPitch = rawMelPitch
+            }
+            prevMelBin = refinedMelBin
+            smoothMelPitch += (rawMelPitch - smoothMelPitch) * (1f - exp(-dtSec * 22f))
+        }
+        prevRawMelStr = rawMelStr
+        val strAlpha = if (rawMelStr > smoothMelStrength) 1f - exp(-dtSec * 20f) else 1f - exp(-dtSec * 5f)
+        smoothMelStrength += (rawMelStr - smoothMelStrength) * strAlpha
+        curMelOnset = max(curMelOnset * exp(-dtSec * 8.5f), mHit).let { if (it < 0.02f) 0f else it }
+
+        // 1-frequency Goertzel stereo pan estimator at tracked melody frequency
+        if (rawMelStr > 0.15f) {
+            val wGoertzel = 2.0 * PI * melHz / SAMPLE_RATE
+            val coeff = 2.0 * cos(wGoertzel)
+            var s1L = 0.0
+            var s2L = 0.0
+            var s1R = 0.0
+            var s2R = 0.0
+            for (i in (FFT_SIZE - 512) until FFT_SIZE) {
+                val s0L = workL[i] + coeff * s1L - s2L
+                s2L = s1L
+                s1L = s0L
+                val s0R = workR[i] + coeff * s1R - s2R
+                s2R = s1R
+                s1R = s0R
+            }
+            val pL = max(0.0, s1L * s1L + s2L * s2L - coeff * s1L * s2L)
+            val pR = max(0.0, s1R * s1R + s2R * s2R - coeff * s1R * s2R)
+            val ampL = sqrt(pL).toFloat()
+            val ampR = sqrt(pR).toFloat()
+            val rawPan = ((ampR - ampL) / (ampR + ampL + 1e-4f)).coerceIn(-1f, 1f)
+            smoothMelPan += (rawPan - smoothMelPan) * (1f - exp(-dtSec / 0.09f))
+        } else {
+            smoothMelPan *= exp(-dtSec * 3f)
+        }
+
         // Map 1024 linear FFT bins -> 512 log-spaced columns with pink-noise tilt, dB floor, and Newtonian gravity
         val invNorm = 1f / (FFT_SIZE * 0.25f)
         val floorDb = noiseFloorDb.coerceIn(-70f, -35f)
@@ -555,88 +646,144 @@ class AudioAnalyzer {
         mid = mVal
         high = hVal
 
-        // Half-wave rectified per-bin spectral flux for Kick (~23-140 Hz), Snare (~210-2400 Hz), Hi-Hat (~5-16 kHz)
+        // Half-wave rectified per-bin spectral flux with high-contrast zero-resting stem envelopes
         var kickFlux = 0f
         var snareFlux = 0f
+        var snareActiveBins = 0
         var hihatFlux = 0f
         for (b in 1 until SPEC_BINS) {
             val curLog = ln(1f + mags[b] * 0.15f)
             val df = max(0f, curLog - prevBinLog[b])
             prevBinLog[b] = curLog
             when {
-                b in 1..6 -> kickFlux += df
-                b in 9..102 -> snareFlux += df
+                b in 2..5 -> kickFlux += df
+                b == 1 || b == 6 -> kickFlux += 0.5f * df
+                b in 9..110 -> {
+                    snareFlux += df
+                    if (df > 0.035f) snareActiveBins++
+                }
                 b in 213..682 -> hihatFlux += df
             }
         }
-        kickFlux /= 6f
-        snareFlux /= 94f
+        kickFlux /= 5.0f
+        val snareBroadband = (0.35f + 1.6f * (snareActiveBins / 102f)).coerceIn(0.35f, 1.5f)
+        snareFlux = (snareFlux / 102f) * snareBroadband
         hihatFlux /= 470f
 
-        val fluxAlpha = 1f - exp(-dtSec * 3.5f)
+        val fluxAlpha = 1f - exp(-dtSec / 1.6f)
         avgKickFlux += (kickFlux - avgKickFlux) * fluxAlpha
         avgSnareFlux += (snareFlux - avgSnareFlux) * fluxAlpha
         avgHihatFlux += (hihatFlux - avgHihatFlux) * fluxAlpha
 
         val sens = onsetSensitivity.coerceIn(0.4f, 2.0f)
-        val thresh = (1.55f / sens).coerceIn(0.85f, 3.0f)
-        val kFloor = 0.012f
-        val sFloor = 0.006f
-        val hFloor = 0.004f
+        val kRatio = kickFlux / (avgKickFlux + 0.014f)
+        val sRatio = snareFlux / (avgSnareFlux + 0.008f)
+        val hRatio = hihatFlux / (avgHihatFlux + 0.005f)
 
-        val kHit = if (kickFlux > avgKickFlux * thresh && kickFlux > kFloor / sens) {
-            ((kickFlux - avgKickFlux) / (avgKickFlux + kFloor) * 1.15f * sens).coerceIn(0f, 1f)
+        val kGate = (1.58f / sens).coerceIn(1.08f, 2.8f)
+        val sGate = (1.55f / sens).coerceIn(1.08f, 2.8f)
+        val hGate = (1.52f / sens).coerceIn(1.06f, 2.8f)
+
+        val kHit = if (kRatio > kGate && kickFlux > 0.016f / sens) {
+            val raw = ((kRatio - 1.20f / sens) * 0.78f * sens).coerceIn(0f, 1f)
+            raw * (2f - raw)
         } else 0f
-        val sHit = if (snareFlux > avgSnareFlux * thresh && snareFlux > sFloor / sens) {
-            ((snareFlux - avgSnareFlux) / (avgSnareFlux + sFloor) * 1.35f * sens).coerceIn(0f, 1f)
+        val sHit = if (sRatio > sGate && snareFlux > 0.008f / sens) {
+            val raw = ((sRatio - 1.20f / sens) * 0.85f * sens).coerceIn(0f, 1f)
+            raw * (2f - raw)
         } else 0f
-        val hHit = if (hihatFlux > avgHihatFlux * thresh && hihatFlux > hFloor / sens) {
-            ((hihatFlux - avgHihatFlux) / (avgHihatFlux + hFloor) * 1.55f * sens).coerceIn(0f, 1f)
+        val hHit = if (hRatio > hGate && hihatFlux > 0.004f / sens) {
+            val raw = ((hRatio - 1.18f / sens) * 0.95f * sens).coerceIn(0f, 1f)
+            raw * (2f - raw)
         } else 0f
 
-        curKick = max(curKick * exp(-dtSec * 12f), kHit)
-        curSnare = max(curSnare * exp(-dtSec * 11f), sHit)
-        curHihat = max(curHihat * exp(-dtSec * 14f), hHit)
+        curKick = max(curKick * exp(-dtSec * 7.5f), kHit).let { if (it < 0.02f) 0f else it }
+        curSnare = max(curSnare * exp(-dtSec * 9.5f), sHit).let { if (it < 0.02f) 0f else it }
+        curHihat = max(curHihat * exp(-dtSec * 15f), hHit).let { if (it < 0.02f) 0f else it }
 
-        if (kHit > 0.30f && rawRms > 0.015f) {
-            if (lastKickNs == 0L) {
-                lastKickNs = nowNs
-            } else {
-                val ioi = (nowNs - lastKickNs) / 1e9f
-                if (ioi >= 0.26f) {
-                    lastKickNs = nowNs
-                    if (ioi <= 1.8f) {
-                        var adj = ioi
-                        while (adj < 0.36f) adj *= 2f
-                        while (adj > 0.84f) adj *= 0.5f
-                        ioiRing[ioiIdx] = adj
-                        ioiIdx = (ioiIdx + 1) % ioiRing.size
-                        ioiCount = min(ioiRing.size, ioiCount + 1)
-                        if (ioiCount >= 3) {
-                            val active = ioiRing.copyOf(ioiCount)
-                            active.sort()
-                            val medIoi = active[ioiCount / 2]
-                            val candBpm = (60f / medIoi).coerceIn(65f, 185f)
-                            estBpm = if (estBpm <= 1f) candBpm else estBpm * 0.82f + candBpm * 0.18f
-                            bpmHoldSec = 0f
-                            val err = if (beatPhase > 0.5f) beatPhase - 1f else beatPhase
-                            beatPhase = (beatPhase - err * 0.25f + 1f) % 1f
-                        }
+        // 50 Hz autocorrelation tempo comb-filter (65–176 BPM) + 4-beat bar clock
+        ossPeak = max(ossPeak, (kickFlux * 2.5f + snareFlux * 1.3f).coerceIn(0f, 4f))
+        ossAccumSec += dtSec
+        while (ossAccumSec >= 0.020f) {
+            ossRing[ossWrite] = ossPeak
+            ossWrite = (ossWrite + 1) and 255
+            ossFilled = min(256, ossFilled + 1)
+            ossAccumSec -= 0.020f
+            ossPeak *= 0.5f
+        }
+        bpmEvalAccum += dtSec
+        if (bpmEvalAccum >= 0.25f) {
+            bpmEvalAccum = 0f
+            if (ossFilled >= 90 && rawRms > 0.012f && curIdleLevel < 0.5f) {
+                val winN = min(160, ossFilled)
+                val startIdx = (ossWrite - winN + 256) and 255
+                var mean = 0f
+                for (i in 0 until winN) {
+                    val v = ossRing[(startIdx + i) and 255]
+                    ossWork[i] = v
+                    mean += v
+                }
+                mean /= winN
+                for (i in 0 until winN) ossWork[i] -= mean
+
+                val maxLag = min(92, winN - 12)
+                for (lag in 16..maxLag) {
+                    var sum = 0f
+                    for (t in lag until winN) {
+                        sum += ossWork[t] * ossWork[t - lag]
                     }
+                    acCorr[lag] = max(0f, sum / (winN - lag))
+                }
+                var bestLag = 25
+                var bestScore = -1f
+                for (lag in 17..46) {
+                    val c1 = acCorr[lag]
+                    val c2 = if (lag * 2 <= maxLag) acCorr[lag * 2] else 0f
+                    val bpmLag = 3000.0 / lag
+                    val prior = exp(-0.5 * ((bpmLag - 118.0) / 48.0).pow(2)).toFloat()
+                    val sc = (c1 + 0.45f * c2) * prior
+                    if (sc > bestScore) {
+                        bestScore = sc
+                        bestLag = lag
+                    }
+                }
+                if (bestScore > 1e-5f) {
+                    val sL = acCorr[(bestLag - 1).coerceAtLeast(16)]
+                    val sC = acCorr[bestLag]
+                    val sR = acCorr[(bestLag + 1).coerceAtMost(maxLag)]
+                    val denom = sL - 2f * sC + sR
+                    val delta = if (abs(denom) > 1e-6f) (0.5f * (sL - sR) / denom).coerceIn(-0.5f, 0.5f) else 0f
+                    val refinedLag = bestLag + delta
+                    val candBpm = (3000f / refinedLag).coerceIn(65f, 176f)
+                    estBpm = if (estBpm <= 1f) candBpm else estBpm * 0.84f + candBpm * 0.16f
                 }
             }
         }
-        bpmHoldSec += dtSec
-        if (bpmHoldSec > 10f || curIdleLevel > 0.5f) {
+        if (curIdleLevel > 0.5f) {
             estBpm = 0f
-            ioiCount = 0
-            lastKickNs = 0L
+            ossFilled = 0
+            beatInBar = 0
+            curDownbeat = 0f
+        } else if (estBpm > 1f) {
+            val nextPhase = beatPhase + dtSec * (estBpm / 60f)
+            if (nextPhase >= 1f) {
+                beatPhase = nextPhase % 1f
+                beatInBar = (beatInBar + 1) and 3
+                if (beatInBar == 0) curDownbeat = 1f
+            } else {
+                beatPhase = nextPhase
+            }
+            if (kHit > 0.50f) {
+                val err = if (beatPhase > 0.5f) beatPhase - 1f else beatPhase
+                beatPhase = ((beatPhase - err * 0.28f) + 1f) % 1f
+                if (beatInBar == 0 && abs(err) < 0.25f) {
+                    curDownbeat = max(curDownbeat, kHit)
+                }
+            }
         }
-        if (estBpm > 1f) {
-            beatPhase = (beatPhase + dtSec * (estBpm / 60f)) % 1f
-        }
+        curDownbeat = (curDownbeat * exp(-dtSec * 6.5f)).let { if (it < 0.02f) 0f else it }
 
-        val beatHit = max(curKick, curSnare * 0.65f)
+        val beatHit = max(curKick, curSnare * 0.55f)
         val beatVal = max(beat * exp(-dtSec * 10f), beatHit)
         beat = beatVal
 
@@ -661,6 +808,7 @@ class AudioAnalyzer {
             curKick, curSnare, curHihat,
             smoothCentroid, smoothFlatness, curIdleLevel, estBpm, beatPhase,
             smoothHype, smoothChromaHue, domPitch,
+            smoothMelPitch, smoothMelStrength, curMelOnset, smoothMelPan, curDownbeat,
         )
         target.metrics = fm
         publishedIdx = nextIdx
@@ -727,5 +875,10 @@ class AudioAnalyzer {
         val hype: Float = 0.35f,
         val chromaHue: Float = 0f,
         val dominantPitch: Int = 0,
+        val melodyPitch: Float = 0.5f,
+        val melodyStrength: Float = 0f,
+        val melodyOnset: Float = 0f,
+        val melodyPan: Float = 0f,
+        val downbeat: Float = 0f,
     )
 }
