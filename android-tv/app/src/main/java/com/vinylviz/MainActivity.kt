@@ -19,6 +19,11 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.vinylviz.sendspin.PrefsIdentityStore
+import com.vinylviz.sendspin.SendspinAdvertiser
+import com.vinylviz.sendspin.SendspinMetadata
+import com.vinylviz.sendspin.SendspinSatellite
+import com.vinylviz.sendspin.SendspinStatus
 import kotlin.math.roundToInt
 import org.json.JSONObject
 import java.io.FileDescriptor
@@ -67,6 +72,16 @@ class MainActivity : Activity() {
     private lateinit var wizardStatus: TextView
     private lateinit var wizardListBox: LinearLayout
     private lateinit var benchResultBox: TextView
+    private lateinit var sendspinInfoBox: TextView
+
+    private lateinit var sendspinIdentity: PrefsIdentityStore
+    private lateinit var sendspin: SendspinSatellite
+    private lateinit var sendspinAdvertiser: SendspinAdvertiser
+    @Volatile private var sendspinEnabled = true
+    @Volatile private var sendspinMeta = SendspinMetadata()
+    @Volatile private var sendspinStatus = SendspinStatus()
+    @Volatile private var sendspinMdnsOk = false
+    private var sendspinOverlayVisible = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("vinylviz_prefs", MODE_PRIVATE) }
@@ -151,6 +166,63 @@ class MainActivity : Activity() {
             handler.post { handlePiJson(json) }
         }
 
+        sendspinEnabled = prefs.getBoolean("sendspin_enabled", true)
+        sendspinIdentity = PrefsIdentityStore(prefs)
+        sendspin = SendspinSatellite(
+            identityStore = sendspinIdentity,
+            clientName = "VinylViz TV",
+            port = 8928,
+            softwareVersion = "4.2.0",
+        )
+        sendspinAdvertiser = SendspinAdvertiser(applicationContext) { ok, msg ->
+            sendspinMdnsOk = ok
+            if (!ok) android.util.Log.w("VinylViz", "Sendspin mDNS: $msg")
+        }
+        sendspin.listener = object : SendspinSatellite.Listener {
+            override fun onPcmChunk(
+                playAtLocalUs: Long,
+                pcmBytes: ByteArray,
+                offset: Int,
+                length: Int,
+                sampleRate: Int,
+                channels: Int,
+                bitDepth: Int,
+            ) {
+                engine.pushSendspinPcm(playAtLocalUs, pcmBytes, offset, length, sampleRate, channels, bitDepth)
+            }
+
+            override fun onStreamClear(fromLocalUs: Long?) {
+                engine.clearSendspinStream(fromLocalUs)
+            }
+
+            override fun onStreamState(streaming: Boolean) {
+                engine.setSendspinStreaming(streaming)
+            }
+
+            override fun onVolumeChanged(volume: Int, muted: Boolean) {
+                engine.setSendspinVolume(volume, muted)
+            }
+
+            override fun onMetadataChanged(meta: SendspinMetadata) {
+                val prevTitle = sendspinMeta.title
+                sendspinMeta = meta
+                if (meta.title.isNotBlank() && meta.title != prevTitle) {
+                    handler.post { showHud() }
+                }
+            }
+
+            override fun onStatusChanged(status: SendspinStatus) {
+                sendspinStatus = status
+                if (sendspinOverlayVisible) {
+                    handler.post { updateSendspinInfoText() }
+                }
+            }
+        }
+        if (sendspinEnabled) {
+            sendspin.start()
+            sendspinAdvertiser.start("VinylViz TV", 8928, "/sendspin")
+        }
+
         buildUi()
         applyRenderQuality(renderer.renderQuality)
         engine.start()
@@ -212,6 +284,7 @@ class MainActivity : Activity() {
                 "auto" -> engine.setInputMode(AudioEngine.InputMode.AUTO)
                 "usb" -> engine.setInputMode(AudioEngine.InputMode.USB)
                 "udp" -> engine.setInputMode(AudioEngine.InputMode.UDP)
+                "sendspin" -> engine.setInputMode(AudioEngine.InputMode.SENDSPIN)
                 "demo" -> engine.setInputMode(AudioEngine.InputMode.DEMO)
             }
         }
@@ -316,7 +389,7 @@ class MainActivity : Activity() {
             ).apply { setMargins(36, 16, 36, 26) }
         )
 
-        // Left-side D-Pad Settings Drawer (15 compact rows)
+        // Left-side D-Pad Settings Drawer (17 compact rows)
         drawerBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(22, 16, 22, 16)
@@ -332,7 +405,7 @@ class MainActivity : Activity() {
         }
         drawerBox.addView(dTitle)
         drawerRows = ArrayList()
-        for (i in 0 until 16) {
+        for (i in 0 until 17) {
             val row = TextView(this).apply {
                 textSize = 13.5f
                 setPadding(16, 4, 16, 4)
@@ -428,6 +501,24 @@ class MainActivity : Activity() {
             )
         )
 
+        // Sendspin / Music Assistant satellite status & Pairing Token popup
+        sendspinInfoBox = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            typeface = Typeface.MONOSPACE
+            setPadding(28, 22, 28, 22)
+            background = cardBg(0xEC)
+            visibility = View.GONE
+        }
+        root.addView(
+            sendspinInfoBox,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+
         setContentView(root)
     }
 
@@ -438,7 +529,8 @@ class MainActivity : Activity() {
             !drawerVisible &&
             !dspVisible &&
             !wizardVisible &&
-            !benchOverlayVisible
+            !benchOverlayVisible &&
+            !sendspinOverlayVisible
         val target = if (show) View.VISIBLE else View.GONE
         if (bridgeHintBox.visibility != target) {
             bridgeHintBox.visibility = target
@@ -836,6 +928,22 @@ class MainActivity : Activity() {
             3 -> "Beat-Synced (${favoriteSet.size} ★ Favs)"
             else -> "OFF"
         }
+        val sendspinSummary = when {
+            !sendspinEnabled -> "OFF"
+            sendspinStatus.streaming && sendspinMeta.title.isNotBlank() ->
+                "Streaming: ${sendspinMeta.title}"
+            sendspinStatus.streaming ->
+                "Streaming (${sendspinStatus.serverName.ifBlank { "Music Assistant" }})"
+            sendspinStatus.connected ->
+                "Connected: ${sendspinStatus.serverName.ifBlank { "Server" }} (${if (sendspinStatus.paired) "Paired" else "Unpaired"})"
+            sendspinStatus.listening && sendspinMdnsOk ->
+                "Listening :8928 (mDNS OK)"
+            sendspinStatus.listening ->
+                "Listening :8928 (mDNS Pending)"
+            sendspinStatus.lastError.isNotBlank() ->
+                "Error: ${sendspinStatus.lastError}"
+            else -> "Starting..."
+        }
         val labels = listOf(
             "Visualizer [${curPresetNorm + 1}/${VisualizerRenderer.PRESET_NAMES.size}]$favStar:  $pName  [OK ★]",
             subRowLabel,
@@ -850,6 +958,7 @@ class MainActivity : Activity() {
             "LED Count:  $piLedCount LEDs$ledSuffix",
             "Raspberry Pi Wi-Fi:  $wifiDetail",
             "Bluetooth Emitter Wizard:  $btInfo",
+            "Music Assistant (Sendspin):  $sendspinSummary  [◀/▶ Toggle • OK Token]",
             "Audio Input Mode:  ${engine.mode}  (${engine.activeSourceLabel})",
             "Auto-Cycle Presets:  $cycleName",
             "GPU FPS Benchmark (${VisualizerRenderer.PRESET_NAMES.size} Presets):  Live $fpsStr fps  •  [OK to Run]",
@@ -955,13 +1064,32 @@ class MainActivity : Activity() {
                 return
             }
             13 -> {
-                engine.cycleMode()
+                if (dir == 0) {
+                    closeDrawer()
+                    openSendspinInfo()
+                    return
+                }
+                sendspinEnabled = !sendspinEnabled
+                prefs.edit().putBoolean("sendspin_enabled", sendspinEnabled).apply()
+                if (sendspinEnabled) {
+                    sendspin.start()
+                    sendspinAdvertiser.start("VinylViz TV", 8928, "/sendspin")
+                } else {
+                    sendspinAdvertiser.stop()
+                    sendspin.stop()
+                    engine.setSendspinStreaming(false)
+                    engine.clearSendspinStream(null)
+                    sendspinMeta = SendspinMetadata()
+                }
             }
             14 -> {
+                engine.cycleMode()
+            }
+            15 -> {
                 renderer.autoCycleMode = (renderer.autoCycleMode + step + 4) % 4
                 prefs.edit().putInt("auto_cycle_mode", renderer.autoCycleMode).apply()
             }
-            15 -> if (dir == 0) {
+            16 -> if (dir == 0) {
                 closeDrawer()
                 triggerBenchmark()
                 return
@@ -969,6 +1097,36 @@ class MainActivity : Activity() {
         }
         refreshDrawer()
         showHud()
+    }
+
+    private fun openSendspinInfo() {
+        sendspinOverlayVisible = true
+        updateSendspinInfoText()
+        sendspinInfoBox.visibility = View.VISIBLE
+        updateBridgeHintVisibility()
+    }
+
+    private fun updateSendspinInfoText() {
+        val tok = sendspinIdentity.pairingToken
+        val wrappedTok = tok.chunked(26).joinToString("\n")
+        val st = sendspinStatus
+        val pairedCount = sendspinIdentity.pairedServerCount()
+        val connLine = when {
+            !sendspinEnabled -> "Status: Disabled (enable in Settings Drawer)"
+            st.connected -> "Connected: ${st.serverName} (${if (st.paired) "Paired" else "Sentinel/Unpaired"}, sync ${String.format("%.1f", st.clockOffsetMs)} ms)"
+            st.listening -> "Listening on port ${st.port} (/sendspin)  |  mDNS: ${if (sendspinMdnsOk) "Advertising _sendspin._tcp" else "Pending"}"
+            else -> "Status: Stopped ${if (st.lastError.isNotBlank()) "(${st.lastError})" else ""}"
+        }
+        sendspinInfoBox.text =
+            "Music Assistant Sendspin v1 Satellite\n" +
+            "───────────────────────────────────────────\n" +
+            "$connLine\n" +
+            "Paired Servers Stored: $pairedCount\n" +
+            "Client ID: ${sendspinIdentity.clientId}\n\n" +
+            "Pairing Token (optional — Music Assistant -> Players -> Pair):\n" +
+            "$wrappedTok\n\n" +
+            "Auto-discovery works out-of-the-box via mDNS (_sendspin._tcp).\n" +
+            "[Press OK or BACK to close]"
     }
 
     private fun openWizard() {
@@ -1074,6 +1232,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        sendspinAdvertiser.stop()
+        sendspin.stop()
         engine.stop()
         projectM.destroy()
         avs.destroy()
@@ -1086,6 +1246,7 @@ class MainActivity : Activity() {
         val m = a.latestSnapshot().metrics
         writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} wmpSub=${renderer.wmpSubPreset} avsSub=${avs.presetIndex} pmSub=${projectM.presetIndex} pmSkipped=${projectM.skippedFailedCount} avsLoaded=${AvsBridge.nativeLoaded} pmLoaded=${ProjectMBridge.nativeLoaded} ov=${renderer.overlayMode} cycle=${renderer.autoCycleMode} ledPat=${ledMapper.patternIndex} favs=${favoriteSet.size} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive} bufMs=${String.format("%.0f", engine.audioBufferLatencyMs)} tracing=${renderer.isTracing}")
         writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} knee=${a.softKneeEnabled} timbre=${renderer.timbreColorEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) rumble=${a.rumbleFilterEnabled} bpm=${String.format("%.1f", m.bpm)} key=${AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]} hype=${String.format("%.2f", m.hype)} kick=${String.format("%.2f", m.kick)} snare=${String.format("%.2f", m.snare)} hat=${String.format("%.2f", m.hihat)} melP=${String.format("%.2f", m.melodyPitch)} melS=${String.format("%.2f", m.melodyStrength)} melO=${String.format("%.2f", m.melodyOnset)} melPan=${String.format("%.2f", m.melodyPan)}")
+        writer.println("${prefix}VinylVizSendspin: enabled=$sendspinEnabled listening=${sendspinStatus.listening} mdns=$sendspinMdnsOk connected=${sendspinStatus.connected} server=${sendspinStatus.serverName} paired=${sendspinStatus.paired} streaming=${sendspinStatus.streaming} offsetMs=${String.format("%.2f", sendspinStatus.clockOffsetMs)} meta=${sendspinMeta.title}|${sendspinMeta.artist}")
         writer.println("${prefix}VinylVizPi: $piSummary")
         if (renderer.isBenchmarking) {
             writer.println("${prefix}VinylVizBench: RUNNING")
@@ -1118,13 +1279,28 @@ class MainActivity : Activity() {
         val m = engine.analyzer.latestSnapshot().metrics
         val bpmStr = if (m.bpm > 1f) "  •  ${m.bpm.roundToInt()} BPM" else ""
         val fpsStr = String.format("%.0f", renderer.currentFps)
+        val trackLine = if (sendspinStatus.streaming && sendspinMeta.title.isNotBlank()) {
+            val artistPart = if (sendspinMeta.artist.isNotBlank()) " — ${sendspinMeta.artist}" else ""
+            "\n♪ ${sendspinMeta.title}$artistPart"
+        } else {
+            ""
+        }
         hudView.text =
             "VinylViz  •  $pName  ($fpsStr fps$bpmStr)\n" +
-            "${engine.activeSourceLabel}  |  Palette: $palName  |  ${engine.ledSyncLabel}  |  Gain: $gainStr\n" +
+            "${engine.activeSourceLabel}  |  Palette: $palName  |  ${engine.ledSyncLabel}  |  Gain: $gainStr$trackLine\n" +
             "◀/▶ Preset   ▲/▼ Gain   OK Settings Menu   ▶❚❚ Auto-Cycle"
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (sendspinOverlayVisible) {
+            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                sendspinOverlayVisible = false
+                sendspinInfoBox.visibility = View.GONE
+                updateBridgeHintVisibility()
+                return true
+            }
+            return true
+        }
         if (benchOverlayVisible) {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
                 benchOverlayVisible = false
@@ -1266,7 +1442,27 @@ class MainActivity : Activity() {
                 openDrawer()
                 return true
             }
+            KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                if (sendspinStatus.connected && sendspinStatus.streaming) {
+                    sendspin.sendControllerCommand("next")
+                    showHud()
+                    return true
+                }
+            }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                if (sendspinStatus.connected && sendspinStatus.streaming) {
+                    sendspin.sendControllerCommand("previous")
+                    showHud()
+                    return true
+                }
+            }
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                if (sendspinStatus.connected && sendspinStatus.streaming) {
+                    val cmd = if (sendspinStatus.playbackState == "playing") "pause" else "play"
+                    sendspin.sendControllerCommand(cmd)
+                    showHud()
+                    return true
+                }
                 renderer.autoCycleMode = if (renderer.autoCycleMode == 0) 1 else 0
                 prefs.edit().putInt("auto_cycle_mode", renderer.autoCycleMode).apply()
                 showHud()

@@ -16,6 +16,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.sin
 
 /**
@@ -26,7 +27,7 @@ class AudioEngine(
     context: Context,
     val analyzer: AudioAnalyzer,
 ) {
-    enum class InputMode { AUTO, USB, UDP, DEMO }
+    enum class InputMode { AUTO, USB, UDP, SENDSPIN, DEMO }
 
     companion object {
         private const val OUT_RATE = 48000
@@ -93,6 +94,20 @@ class AudioEngine(
     private val ringR = FloatArray(RING_FRAMES)
     private var ringW = 0
     private var ringRIdx = 0
+
+    private class TimedPcmChunk(
+        val playAtUs: Long,
+        val frames: Int,
+        val samples: ShortArray,
+        var readFrame: Int = 0,
+    )
+
+    private val sendspinLock = Any()
+    private val sendspinQueue = ArrayDeque<TimedPcmChunk>()
+    @Volatile private var sendspinStreaming = false
+    @Volatile private var lastSendspinMs = 0L
+    @Volatile private var sendspinGain = 1.0f
+    private var sendspinFadeGain = 0f
     private var ringFill = 0
     private var primed = false
     private var fadeGain = 0f
@@ -157,7 +172,8 @@ class AudioEngine(
         val next = when (mode) {
             InputMode.AUTO -> InputMode.USB
             InputMode.USB -> InputMode.UDP
-            InputMode.UDP -> InputMode.DEMO
+            InputMode.UDP -> InputMode.SENDSPIN
+            InputMode.SENDSPIN -> InputMode.DEMO
             InputMode.DEMO -> InputMode.AUTO
         }
         setInputMode(next)
@@ -169,6 +185,140 @@ class AudioEngine(
         synchronized(ringLock) {
             ringW = 0; ringRIdx = 0; ringFill = 0; primed = false
             totalUnderruns = 0; totalOverflows = 0
+        }
+        if (target != InputMode.AUTO && target != InputMode.SENDSPIN) {
+            synchronized(sendspinLock) {
+                sendspinQueue.clear()
+                sendspinFadeGain = 0f
+            }
+        }
+    }
+
+    fun pushSendspinPcm(
+        playAtLocalUs: Long,
+        pcmBytes: ByteArray,
+        offset: Int,
+        length: Int,
+        sampleRate: Int,
+        channels: Int,
+        bitDepth: Int,
+    ) {
+        val ch = channels.coerceIn(1, 2)
+        val bytesPerSample = when (bitDepth) {
+            24 -> 3
+            else -> 2
+        }
+        val frameBytes = ch * bytesPerSample
+        if (length < frameBytes || sampleRate <= 0) return
+        val inFrames = length / frameBytes
+        if (inFrames <= 0) return
+
+        val stereoIn = ShortArray(inFrames * 2)
+        var pos = offset
+        for (i in 0 until inFrames) {
+            val l = readPcmSample16(pcmBytes, pos, bytesPerSample)
+            pos += bytesPerSample
+            val r = if (ch == 2) {
+                val v = readPcmSample16(pcmBytes, pos, bytesPerSample)
+                pos += bytesPerSample
+                v
+            } else {
+                l
+            }
+            stereoIn[i * 2] = l
+            stereoIn[i * 2 + 1] = r
+        }
+
+        val outSamples: ShortArray
+        val outFrames: Int
+        if (sampleRate == OUT_RATE || inFrames < 2) {
+            outSamples = stereoIn
+            outFrames = inFrames
+        } else {
+            outFrames = max(1, ((inFrames.toLong() * OUT_RATE) / sampleRate).toInt())
+            outSamples = ShortArray(outFrames * 2)
+            val ratio = (inFrames - 1).toDouble() / max(1, outFrames - 1).toDouble()
+            for (i in 0 until outFrames) {
+                val p = i * ratio
+                val idx = p.toInt().coerceIn(0, inFrames - 2)
+                val f = (p - idx).toFloat()
+                val l0 = stereoIn[idx * 2].toFloat()
+                val r0 = stereoIn[idx * 2 + 1].toFloat()
+                val l1 = stereoIn[(idx + 1) * 2].toFloat()
+                val r1 = stereoIn[(idx + 1) * 2 + 1].toFloat()
+                outSamples[i * 2] = (l0 + (l1 - l0) * f).toInt().coerceIn(-32767, 32767).toShort()
+                outSamples[i * 2 + 1] = (r0 + (r1 - r0) * f).toInt().coerceIn(-32767, 32767).toShort()
+            }
+        }
+
+        synchronized(sendspinLock) {
+            while (sendspinQueue.size >= 1500) {
+                sendspinQueue.removeFirst()
+            }
+            sendspinQueue.addLast(TimedPcmChunk(playAtLocalUs, outFrames, outSamples))
+        }
+        lastSendspinMs = System.currentTimeMillis()
+    }
+
+    private fun readPcmSample16(buf: ByteArray, off: Int, bytesPerSample: Int): Short {
+        return if (bytesPerSample == 3) {
+            ((buf[off + 2].toInt() shl 8) or (buf[off + 1].toInt() and 0xFF)).toShort()
+        } else {
+            ((buf[off + 1].toInt() shl 8) or (buf[off].toInt() and 0xFF)).toShort()
+        }
+    }
+
+    fun clearSendspinStream(fromLocalUs: Long?) {
+        synchronized(sendspinLock) {
+            if (fromLocalUs == null) {
+                sendspinQueue.clear()
+                sendspinFadeGain = 0f
+                return
+            }
+            while (sendspinQueue.isNotEmpty()) {
+                val last = sendspinQueue.last()
+                val endUs = last.playAtUs + (last.frames.toLong() * 1_000_000L) / OUT_RATE
+                if (last.playAtUs >= fromLocalUs) {
+                    sendspinQueue.removeLast()
+                } else if (endUs > fromLocalUs) {
+                    val keepFrames = (((fromLocalUs - last.playAtUs) * OUT_RATE) / 1_000_000L)
+                        .toInt()
+                        .coerceIn(0, last.frames)
+                    if (keepFrames <= last.readFrame) {
+                        sendspinQueue.removeLast()
+                    } else {
+                        val trimmed = last.samples.copyOf(keepFrames * 2)
+                        sendspinQueue.removeLast()
+                        sendspinQueue.addLast(TimedPcmChunk(last.playAtUs, keepFrames, trimmed, last.readFrame))
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+            if (sendspinQueue.isEmpty()) sendspinFadeGain = 0f
+        }
+    }
+
+    fun setSendspinStreaming(active: Boolean) {
+        sendspinStreaming = active
+        if (!active) {
+            synchronized(sendspinLock) {
+                if (sendspinQueue.isEmpty()) {
+                    lastSendspinMs = 0L
+                    sendspinFadeGain = 0f
+                }
+            }
+        } else {
+            lastSendspinMs = System.currentTimeMillis()
+        }
+    }
+
+    fun setSendspinVolume(volume: Int, muted: Boolean) {
+        sendspinGain = if (muted || volume <= 0) {
+            0f
+        } else {
+            (volume.coerceIn(0, 100) / 100f).toDouble().pow(1.5).toFloat()
         }
     }
 
@@ -431,6 +581,7 @@ class AudioEngine(
         var demoT = 0.0
         var demoFrameIdx = 0
         var extPlayedFrames = 0L
+        var sendspinPlayedFrames = 0L
         var lastLogMs = System.currentTimeMillis()
         val notes = doubleArrayOf(110.0, 130.81, 164.81, 196.0, 220.0, 196.0, 164.81, 146.83)
 
@@ -475,9 +626,126 @@ class AudioEngine(
 
         while (running.get()) {
             val now = System.currentTimeMillis()
-            val extLive = (mode != InputMode.DEMO) && (now - lastExternalMs < 1500)
-            isExternalPlaying = extLive
+            val extLive = (mode == InputMode.AUTO || mode == InputMode.USB || mode == InputMode.UDP) &&
+                (now - lastExternalMs < 1500)
+            val sendspinHasQueued = synchronized(sendspinLock) { sendspinQueue.isNotEmpty() }
+            val sendspinLive = !extLive &&
+                (mode == InputMode.SENDSPIN || mode == InputMode.AUTO) &&
+                (sendspinStreaming || sendspinHasQueued)
+            isExternalPlaying = extLive || sendspinLive
             var logMsg: String? = null
+
+            if (sendspinLive) {
+                extPlayedFrames = 0L
+                activeRate = OUT_RATE
+                activeSourceLabel = "MUSIC ASSISTANT (48kHz)"
+
+                val nowUs = System.nanoTime() / 1000L
+                val headNow = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                val queuedUs = (((audioSubmittedFrames - headNow).coerceIn(0L, 24000L)) * 1_000_000L) / OUT_RATE
+                val playSlotUs = nowUs + queuedUs + (if (avSyncMs < 0) abs(avSyncMs) * 1000L else 0L)
+                val blockUs = (blockFrames.toLong() * 1_000_000L) / OUT_RATE
+
+                outPcm.fill(0)
+                var producedAudio = false
+                synchronized(sendspinLock) {
+                    while (sendspinQueue.isNotEmpty()) {
+                        val headChunk = sendspinQueue.first()
+                        val expectedUs = headChunk.playAtUs + (headChunk.readFrame.toLong() * 1_000_000L) / OUT_RATE
+                        if (expectedUs >= playSlotUs - 45_000L) break
+                        val staleFrames = (((playSlotUs - expectedUs) * OUT_RATE) / 1_000_000L).toInt()
+                        val availInChunk = headChunk.frames - headChunk.readFrame
+                        if (staleFrames >= availInChunk) {
+                            sendspinQueue.removeFirst()
+                            sendspinFadeGain = 0f
+                        } else if (staleFrames > 0) {
+                            headChunk.readFrame += staleFrames
+                            sendspinFadeGain = 0f
+                            break
+                        } else {
+                            break
+                        }
+                    }
+
+                    val firstChunk = sendspinQueue.firstOrNull()
+                    if (firstChunk == null) {
+                        sendspinFadeGain = 0f
+                    } else {
+                        val expectedUs = firstChunk.playAtUs + (firstChunk.readFrame.toLong() * 1_000_000L) / OUT_RATE
+                        val diffUs = expectedUs - playSlotUs
+                        if (diffUs >= blockUs) {
+                            sendspinFadeGain = 0f
+                        } else {
+                            var outIdx = 0
+                            var framesRemaining = blockFrames
+                            var consumeBudget = blockFrames
+                            var repeatLastFrame = false
+
+                            if (diffUs in 1L until blockUs && sendspinFadeGain < 0.05f) {
+                                val padFrames = ((diffUs * OUT_RATE) / 1_000_000L).toInt().coerceIn(0, blockFrames - 1)
+                                outIdx = padFrames
+                                framesRemaining = blockFrames - padFrames
+                                consumeBudget = framesRemaining
+                            } else if (diffUs in 5_000L until blockUs) {
+                                consumeBudget = blockFrames - 1
+                                repeatLastFrame = true
+                            } else if (diffUs in -45_000L..-5_000L) {
+                                consumeBudget = blockFrames + 1
+                            }
+
+                            var lastL: Short = 0
+                            var lastR: Short = 0
+                            var consumed = 0
+                            val gain = sendspinGain
+                            while (consumed < consumeBudget && sendspinQueue.isNotEmpty()) {
+                                val c = sendspinQueue.first()
+                                if (c.readFrame >= c.frames) {
+                                    sendspinQueue.removeFirst()
+                                    continue
+                                }
+                                sendspinFadeGain = (sendspinFadeGain + (1f / 128f)).coerceAtMost(1f)
+                                val totalGain = sendspinFadeGain * gain
+                                val l = (c.samples[c.readFrame * 2] * totalGain).toInt().coerceIn(-32767, 32767).toShort()
+                                val r = (c.samples[c.readFrame * 2 + 1] * totalGain).toInt().coerceIn(-32767, 32767).toShort()
+                                c.readFrame++
+                                consumed++
+                                if (outIdx < blockFrames) {
+                                    outPcm[outIdx * 2] = l
+                                    outPcm[outIdx * 2 + 1] = r
+                                    lastL = l
+                                    lastR = r
+                                    outIdx++
+                                    producedAudio = true
+                                }
+                                if (c.readFrame >= c.frames) {
+                                    sendspinQueue.removeFirst()
+                                }
+                            }
+                            if (repeatLastFrame && outIdx < blockFrames) {
+                                outPcm[outIdx * 2] = lastL
+                                outPcm[outIdx * 2 + 1] = lastR
+                            }
+                        }
+                    }
+                }
+
+                val curSendspinSec = if (producedAudio) {
+                    val sec = sendspinPlayedFrames.toFloat() / OUT_RATE
+                    sendspinPlayedFrames += blockFrames
+                    sec
+                } else {
+                    -1f
+                }
+                emitAligned(outPcm, -1f, curSendspinSec)
+
+                if (now - lastLogMs >= 2000L) {
+                    val qLen = synchronized(sendspinLock) { sendspinQueue.size }
+                    debugSummary = "src=$activeSourceLabel q=$qLen gain=${String.format("%.2f", sendspinGain)} streaming=$sendspinStreaming"
+                    lastLogMs = now
+                }
+                continue
+            }
+            sendspinPlayedFrames = 0L
 
             if (extLive) {
                 var available: Int
@@ -593,6 +861,7 @@ class AudioEngine(
                     InputMode.DEMO -> if (usingDemoTrack) "DEMO TRACK" else "DEMO SYNTH"
                     InputMode.USB -> if (usbTransport.isConnected) "USB IDLE" else "WAIT USB -> DEMO"
                     InputMode.UDP -> "WAIT UDP -> DEMO"
+                    InputMode.SENDSPIN -> "WAIT MUSIC ASST -> DEMO"
                     InputMode.AUTO -> if (usingDemoTrack) "AUTO (DEMO TRACK)" else "AUTO (DEMO SYNTH)"
                 }
                 var curDemoSec = -1f

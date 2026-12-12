@@ -23,3 +23,10 @@
 
 ## 4. Bundled Demo Audio (`android-tv/app/src/main/assets/demo/vinyl_demo.ogg`)
 - **Author & License:** 100%-original procedural audio synthesized from scratch by `tools/generate_demo_track.py` and released into the public domain / CC0-1.0 (as well as MIT under this repository).
+
+## 6. Music Assistant Sendspin v1 Satellite (`android-tv/app/src/main/java/com/vinylviz/sendspin/`)
+- **Sendspin Protocol Specification (`Sendspin/spec`):** https://github.com/Sendspin/spec — Open Home Foundation (**Community Specification License 1.0**). Wire framing, `Noise_KKpsk2_25519_ChaChaPoly_SHA256` authentication, `pairing_psk` (`SP:0...`), and role schemas (`player@v1`, `metadata@v1`, `controller@v1`).
+- **Sendspin Time Filter (`Sendspin/time-filter`):** https://github.com/Sendspin/time-filter — Open Home Foundation (**Apache License 2.0**). Two-state Kalman clock offset/drift estimator ported to Kotlin in `SendspinTimeFilter.kt`.
+- **`SendspinDroid` (`chrisuthe/SendspinDroid`):** https://github.com/chrisuthe/SendspinDroid (**MIT License**) — Reference Android TV Sendspin satellite patterns (`AudioTrack` playback-head sync & NSD advertisement).
+- **BouncyCastle (`org.bouncycastle:bcprov-jdk18on`):** https://www.bouncycastle.org/ (**MIT / Bouncy Castle License**) — Low-level X25519, SHA-256, HMAC, and ChaCha20-Poly1305 cryptographic primitives.
+- **Java-WebSocket (`org.java-websocket:Java-WebSocket`):** https://github.com/TooTallNate/Java-WebSocket (**MIT License**) — Lightweight embedded WebSocket server for incoming Music Assistant Sendspin satellite connections.

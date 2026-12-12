@@ -2,6 +2,14 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [4.2.0] - 2026-12-12
+### Added
+- **Music Assistant Sendspin v1 Satellite (`com.vinylviz.sendspin.*`, `AudioEngine.kt`, `MainActivity.kt`):**
+  - Advertises VinylViz natively via Android `NsdManager` + Wi-Fi `MulticastLock` (`_sendspin._tcp`, port `8928`, path `/sendspin`) so Music Assistant auto-discovers VinylViz as a synchronized satellite speaker — enabling lossless multi-room streaming from Music Assistant, Spotify Connect, AirPlay, local libraries, and radio directly into all **37 visualizers** and **WS2812B Ambilight LEDs**.
+  - Implements the full **Sendspin v1 Noise `KKpsk2_25519_ChaChaPoly_SHA256`** transport protocol (`SendspinCrypto.kt`, `SendspinSatellite.kt`) using BouncyCastle low-level primitives, supporting both zero-config **unpaired sentinel access** (`SENTINEL_PSK`) and persistent **`pairing_psk` (`SP:0...`) token pairing** with in-band Noise re-handshake (`LONG_TERM` PSK stored in `SharedPreferences`), binary Type `0`/`1`/`4` framing, and chunk reassembly.
+  - Ports Sendspin's 2-state **Kalman clock synchronization filter** (`SendspinTimeFilter.kt`) with 8-sample ping bursts and timed 48 kHz PCM playout scheduling (`InputMode.SENDSPIN` + automatic switching in `InputMode.AUTO`, soft 1-frame drift alignment, `stream/clear` truncation, perceptual volume curve, track metadata HUD `♪ Title — Artist`, and TV remote Play/Pause/Next/Previous forwarding).
+  - Adds a **Music Assistant (Sendspin)** toggle and optional **`SP:0...` Pairing Token** viewer to the TV Settings Drawer (now 17 rows).
+
 ## [4.1.0] - 2026-12-12
 ### Added & Improved
 - **7th WS2812B LED Pattern — `Screen Ambilight` (`LedColorMapper.kt`, `VisualizerRenderer.kt`):** Samples the async `16×9` GPU framebuffer probe across all 37 presets (including native MilkDrop `.milk` and Winamp AVS `.avs`) with weighted center sampling, chroma lift, and Kick/Snare brightness modulation so LED strips match live screen colors in real time.

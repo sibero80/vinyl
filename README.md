@@ -92,7 +92,8 @@ Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): playback-hea
 - **In-App LED Strip Tuning (`LED_CFG`):** Adjust LED mode (`Reactive` / `Warm Ambient` / `Off`), brightness (`0–255`), and strip length (`10–300`) directly from the TV remote; saved automatically to `/etc/vinyl-bridge.conf`.
 - **A/V Sync Offset (`-200ms` to `+200ms`):** Compensate for soundbar/AVR HDMI latency or TV picture processing delay in `10ms` steps.
 - **Pi Wi-Fi Smart Radio Toggle (`ON` / `AUTO` / `OFF`):** On single-radio Pi Zero W boards, `AUTO` pauses Wi-Fi while Bluetooth A2DP is actively streaming over USB to eliminate 2.4 GHz stutter, and resumes Wi-Fi 20 seconds after playback stops.
-- **Friendly No-Bridge Banner:** Shows a dismissible setup hint on Demo Synth until a USB or LAN UDP audio source starts.
+- **Friendly No-Bridge Banner:** Shows a dismissible setup hint on Demo Synth until a USB, Music Assistant Sendspin, or LAN UDP audio source starts.
+- **Music Assistant Sendspin v1 Satellite (`_sendspin._tcp` on port `8928`):** Automatically advertises VinylViz on your LAN so **Music Assistant** (including Spotify Connect, AirPlay, and local libraries) discovers VinylViz as a sample-synced TV speaker + visualizer + WS2812B Ambilight satellite. Supports zero-config unpaired streaming (`unpaired_access`) as well as optional `SP:0...` pairing tokens (`OK` on the **Music Assistant (Sendspin)** row in the Settings Drawer).
 
 ---
 
@@ -157,8 +158,8 @@ Deploy to Chromecast / Android TV (enable **Developer options → Wireless debug
 ### Remote Controls
 - **◀ / ▶:** Cycle visualizer presets (`1–37`)
 - **▲ / ▼:** Adjust visualizer sensitivity gain (`0.4x – 4.0x`)
-- **OK / Center / Menu:** Open 16-row Settings Drawer (Visualizers, dynamic Sub-Presets for WMP Suite/AVS/MilkDrop, Color Palettes, Foreground Overlays, Render Quality `540p`/`720p HWC`/`900p`/`1080p`, A/V Sync Offset, DSP Tuning, LED Mode/Pattern/Brightness/Count, Pi Wi-Fi, BT Wizard, Input Mode, Auto-Cycle, 37-Preset GPU Benchmark)
-- **Play / Pause:** Toggle beat-synced / 20s preset auto-cycle
+- **OK / Center / Menu:** Open 17-row Settings Drawer (Visualizers, dynamic Sub-Presets for WMP Suite/AVS/MilkDrop, Color Palettes, Foreground Overlays, Render Quality `540p`/`720p HWC`/`900p`/`1080p`, A/V Sync Offset, DSP Tuning, LED Mode/Pattern/Brightness/Count, Pi Wi-Fi, BT Wizard, **Music Assistant Sendspin Toggle & Pairing Token**, Input Mode `AUTO`/`USB`/`UDP`/`SENDSPIN`/`DEMO`, Auto-Cycle, 37-Preset GPU Benchmark)
+- **Play / Pause / Next / Previous:** Control Music Assistant playback when streaming via Sendspin (or toggle preset auto-cycle when idle)
 - **Back:** Hide bridge banner / close menus / show HUD
 
 ---

@@ -46,4 +46,8 @@ android {
 
 dependencies {
     implementation("org.jetbrains.kotlin:kotlin-stdlib:1.9.24")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
+    implementation("org.java-websocket:Java-WebSocket:1.5.7")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
