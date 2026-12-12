@@ -125,6 +125,7 @@ class AudioAnalyzer {
     @Volatile var scopeTriggerEnabled = true
     @Volatile var ambientIdleEnabled = true
     @Volatile var rumbleFilterEnabled = true
+    @Volatile var softKneeEnabled = true
 
     private var agcMult = 1.0f
     private var lastSnapshotNs = 0L
@@ -653,7 +654,9 @@ class AudioAnalyzer {
             val sP1 = smoothSpec[(x + 2).coerceAtMost(TEX_WIDTH - 1)]
             val sP2 = smoothSpec[(x + 4).coerceAtMost(TEX_WIDTH - 1)]
             val avg5 = (sM2 + 2f * sM1 + 4f * s0 + 2f * sP1 + sP2) * 0.1f
-            val out = (s0 * (1f - sm) + avg5 * sm).coerceIn(0f, 1f)
+            val rawSm = (s0 * (1f - sm) + avg5 * sm).coerceIn(0f, 1f)
+            // CAVA soft-knee compressor prevents compressed loud masters from saturating visuals
+            val out = if (softKneeEnabled) (rawSm * 1.62f / (0.62f + rawSm)).coerceIn(0f, 1f) else rawSm
             displaySpec[x] = out
             tex[x] = (out * 255f).toInt().coerceIn(0, 255).toByte()
         }

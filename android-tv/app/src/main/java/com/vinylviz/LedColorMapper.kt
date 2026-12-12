@@ -18,6 +18,7 @@ class LedColorMapper(initialLedCount: Int = 60) {
             "Dual Stereo VU",
             "Chord Mood Wash",
             "Melody + Stems",
+            "Screen Ambilight",
         )
     }
 
@@ -34,6 +35,15 @@ class LedColorMapper(initialLedCount: Int = 60) {
     private val tmpRgb = IntArray(3)
     private val kRgb = IntArray(3)
     private val mRgb = IntArray(3)
+    private val screenRgb = FloatArray(16 * 9 * 3)
+    @Volatile private var hasScreenRgb = false
+
+    @Synchronized
+    fun updateScreenRgb16x9(rgb16x9: FloatArray) {
+        val n = minOf(rgb16x9.size, screenRgb.size)
+        System.arraycopy(rgb16x9, 0, screenRgb, 0, n)
+        hasScreenRgb = n >= 16 * 9 * 3
+    }
 
     init {
         initHeader()
@@ -241,37 +251,73 @@ class LedColorMapper(initialLedCount: Int = 60) {
                         fillHsvRgb(metrics.chromaHue + 0.08f * wave, (0.78f - shimmerDesat).coerceIn(0.4f, 0.95f), bright, tmpRgb)
                     }
                 }
-                5 -> {
-                    // Melody + Stems: dark rest floor -> warm Kick center bloom + cyan-white Snare edge bursts + Pitch/Pan Melody comet
-                    val edgeDist = max(0f, norm - 0.72f) / 0.28f
-                    val kickBloom = exp(-norm * (4.2f - 2.6f * metrics.kick)) * metrics.kick * 0.95f
-                    val snareEdge = edgeDist * edgeDist * metrics.snare * 0.95f
-                    val melIdx = (metrics.melodyPan * 0.45f + 0.5f) * max(1, ledCount - 1)
-                    val dMel = abs(i - melIdx) / max(2.2f, ledCount * (0.06f + 0.06f * metrics.melodyOnset))
-                    val melGlow = exp(-dMel * dMel) * (metrics.melodyStrength * 0.92f + metrics.melodyOnset * 0.65f)
-                    val hiGlint = sparkleVal.getOrNull(i) ?: 0f
-
-                    val rBase = 0.03f
-                    var rr = rBase
-                    var gg = rBase
-                    var bb = rBase * 1.4f
-
-                    if (palette.useOverride) {
-                        val kCol = ColorPalette.sampleRgb(palette, 0.10f)
-                        val mCol = ColorPalette.sampleRgb(palette, (0.45f + 0.55f * metrics.melodyPitch).coerceIn(0f, 1f))
-                        rr += kCol[0] * kickBloom + mCol[0] * melGlow + 0.80f * snareEdge + 0.25f * hiGlint
-                        gg += kCol[1] * kickBloom + mCol[1] * melGlow + 0.95f * snareEdge + 0.25f * hiGlint
-                        bb += kCol[2] * kickBloom + mCol[2] * melGlow + 1.00f * snareEdge + 0.30f * hiGlint
+                5, 6 -> {
+                    if (pat == 6 && hasScreenRgb) {
+                        // Screen Ambilight: sample live 16x9 visual probe across LED strip X with vertical weight & beat lift
+                        val fx = norm * 15f
+                        val x0 = fx.toInt().coerceIn(0, 14)
+                        val x1 = x0 + 1
+                        val tx = fx - x0
+                        var sr = 0f
+                        var sg = 0f
+                        var sb = 0f
+                        var wTot = 0f
+                        for (y in 2..6) {
+                            val wy = if (y == 4) 1.5f else 1.0f
+                            val o0 = (y * 16 + x0) * 3
+                            val o1 = (y * 16 + x1) * 3
+                            val r = screenRgb[o0] * (1f - tx) + screenRgb[o1] * tx
+                            val g = screenRgb[o0 + 1] * (1f - tx) + screenRgb[o1 + 1] * tx
+                            val b = screenRgb[o0 + 2] * (1f - tx) + screenRgb[o1 + 2] * tx
+                            sr += r * wy
+                            sg += g * wy
+                            sb += b * wy
+                            wTot += wy
+                        }
+                        val beatBoost = 1.05f + 0.42f * metrics.kick + 0.30f * metrics.snare
+                        var rr = (sr / wTot) * beatBoost
+                        var gg = (sg / wTot) * beatBoost
+                        var bb = (sb / wTot) * beatBoost
+                        // Subtle chroma stretch so Ambilight LEDs pop rather than washing white
+                        val lum = 0.299f * rr + 0.587f * gg + 0.114f * bb
+                        rr = max(0f, lum + (rr - lum) * 1.28f)
+                        gg = max(0f, lum + (gg - lum) * 1.28f)
+                        bb = max(0f, lum + (bb - lum) * 1.28f)
+                        tmpRgb[0] = (rr * 255f).toInt().coerceIn(4, 255)
+                        tmpRgb[1] = (gg * 255f).toInt().coerceIn(4, 255)
+                        tmpRgb[2] = (bb * 255f).toInt().coerceIn(6, 255)
                     } else {
-                        fillHsvRgb(baseHue, 0.90f, kickBloom.coerceIn(0f, 1f), kRgb)
-                        fillHsvRgb((0.58f + metrics.melodyPitch * 0.30f) % 1f, 0.85f, melGlow.coerceIn(0f, 1f), mRgb)
-                        rr += kRgb[0] / 255f + mRgb[0] / 255f + 0.80f * snareEdge + 0.25f * hiGlint
-                        gg += kRgb[1] / 255f + mRgb[1] / 255f + 0.95f * snareEdge + 0.25f * hiGlint
-                        bb += kRgb[2] / 255f + mRgb[2] / 255f + 1.00f * snareEdge + 0.30f * hiGlint
+                        // Melody + Stems: dark rest floor -> warm Kick center bloom + cyan-white Snare edge bursts + Pitch/Pan Melody comet
+                        val edgeDist = max(0f, norm - 0.72f) / 0.28f
+                        val kickBloom = exp(-norm * (4.2f - 2.6f * metrics.kick)) * metrics.kick * 0.95f
+                        val snareEdge = edgeDist * edgeDist * metrics.snare * 0.95f
+                        val melIdx = (metrics.melodyPan * 0.45f + 0.5f) * max(1, ledCount - 1)
+                        val dMel = abs(i - melIdx) / max(2.2f, ledCount * (0.06f + 0.06f * metrics.melodyOnset))
+                        val melGlow = exp(-dMel * dMel) * (metrics.melodyStrength * 0.92f + metrics.melodyOnset * 0.65f)
+                        val hiGlint = sparkleVal.getOrNull(i) ?: 0f
+
+                        val rBase = 0.03f
+                        var rr = rBase
+                        var gg = rBase
+                        var bb = rBase * 1.4f
+
+                        if (palette.useOverride) {
+                            val kCol = ColorPalette.sampleRgb(palette, 0.10f)
+                            val mCol = ColorPalette.sampleRgb(palette, (0.45f + 0.55f * metrics.melodyPitch).coerceIn(0f, 1f))
+                            rr += kCol[0] * kickBloom + mCol[0] * melGlow + 0.80f * snareEdge + 0.25f * hiGlint
+                            gg += kCol[1] * kickBloom + mCol[1] * melGlow + 0.95f * snareEdge + 0.25f * hiGlint
+                            bb += kCol[2] * kickBloom + mCol[2] * melGlow + 1.00f * snareEdge + 0.30f * hiGlint
+                        } else {
+                            fillHsvRgb(baseHue, 0.90f, kickBloom.coerceIn(0f, 1f), kRgb)
+                            fillHsvRgb((0.58f + metrics.melodyPitch * 0.30f) % 1f, 0.85f, melGlow.coerceIn(0f, 1f), mRgb)
+                            rr += kRgb[0] / 255f + mRgb[0] / 255f + 0.80f * snareEdge + 0.25f * hiGlint
+                            gg += kRgb[1] / 255f + mRgb[1] / 255f + 0.95f * snareEdge + 0.25f * hiGlint
+                            bb += kRgb[2] / 255f + mRgb[2] / 255f + 1.00f * snareEdge + 0.30f * hiGlint
+                        }
+                        tmpRgb[0] = (rr * 255f).toInt().coerceIn(0, 255)
+                        tmpRgb[1] = (gg * 255f).toInt().coerceIn(0, 255)
+                        tmpRgb[2] = (bb * 255f).toInt().coerceIn(0, 255)
                     }
-                    tmpRgb[0] = (rr * 255f).toInt().coerceIn(0, 255)
-                    tmpRgb[1] = (gg * 255f).toInt().coerceIn(0, 255)
-                    tmpRgb[2] = (bb * 255f).toInt().coerceIn(0, 255)
                 }
                 else -> {
                     val bandIdx = (norm * 48f).toInt().coerceIn(0, 63)
@@ -302,7 +348,11 @@ class LedColorMapper(initialLedCount: Int = 60) {
             }
 
             val base = i * 3
-            val smoothAlpha = if (pat == 1 || pat == 2) 0.72f else 0.55f
+            val smoothAlpha = when (pat) {
+                1, 2 -> 0.72f
+                6 -> 0.65f
+                else -> 0.55f
+            }
             val oneMinus = 1f - smoothAlpha
             smoothRgb[base] = smoothRgb[base] * oneMinus + tmpRgb[0] * smoothAlpha
             smoothRgb[base + 1] = smoothRgb[base + 1] * oneMinus + tmpRgb[1] * smoothAlpha

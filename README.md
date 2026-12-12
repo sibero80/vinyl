@@ -75,19 +75,19 @@ Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): playback-hea
 | 29 | WMP: Spikes & Amoeba | Ported from MIT `Manaiakalani/now-playing` starburst spikes + organic membrane |
 | 30 | WMP: Particle Sheet | Ported from MIT `Manaiakalani/now-playing` tilted XP magenta→cyan 3D dot sheet |
 | 31 | WMP: Energy Bliss | Clean-room XP Media Center luminous aurora ribbons |
-| 32 | Winamp: Geiss Vector Plasma | Polar petal/crystal warp adapted from BSD 3-Clause `geissomatik/geiss` |
+| 32 | Winamp: Geiss Vector Plasma | 10-map polar/tunnel/black-hole warp + 4 waveforms adapted from BSD 3-Clause `geissomatik/geiss` |
 | 33 | Classic: GOOM Flow | Clean-room GOOM 2k4-inspired spiral tentacle zoom flow |
 | 34 | Winamp 2.x: Classic Analyzer | Authentic 19-band green→yellow→red segmented LED bars + mini scope |
 | 35 | WMP: Classic Suite *(18 sub-presets)* | Unified `now-playing` feedback shader (*Plenoptic*, *Musical Colors*, *Battery*, *Alchemy*, *Ambience*) |
-| 36 | Winamp Native (`libavs`, 20 `.avs` presets)* | Authentic portable WDL-EEL2 + SIMDe NEON engine running classic `.avs` presets |
-| 37 | MilkDrop Native (`libprojectM` v4, 80 `.milk` presets + 64 textures)* | Authentic MilkDrop GLES3 engine w/ Cream of the Crop catalog (**59.9 fps**) |
+| 36 | Winamp Native (`libavs`, 20 `.avs` presets)* | Async double-buffered WDL-EEL2 + SIMDe NEON engine w/ melody mouse steering & custom `/sdcard/VinylViz/avs/` folder |
+| 37 | MilkDrop Native (`libprojectM` v4, 80 `.milk` presets + 64 textures)* | Auto-skip failed shaders, melody touch waves, DSP beat sync & custom `/sdcard/VinylViz/milkdrop*/` folders (**59.9 fps**) |
 
 *\*Presets #36 and #37 activate automatically when native libraries are compiled via `./scripts/build-libavs-android.sh` and `./scripts/build-projectm-android.sh`.*
 
 ### Smart Playback & TV-Remote Control
 - **Audio Reactivity & DSP Tuning Sub-Menu:** Switch live between 4 curated DSP profiles (**Balanced Vinyl**, **Club Punchy**, **Smooth Ambient**, **Studio Accurate**) or tune Auto Gain (AGC), input gain trim, treble tilt (`0` to `+6 dB/oct`), dB noise floor (`-70` to `-35 dB`), Newtonian gravity falloff, spatial smoothing, onset sensitivity, audio-driven shader motion, rising zero-crossing scope lock, spectral-centroid timbre tinting, vinyl side-end ambient idle, and a **28 Hz turntable rumble HPF** — with real-time AGC, autocorrelation BPM, Key (`C–B`), Hype %, and `K/S/H/M` stem meters.
 - **Favorites (`★`), Beat-Synced Crossfading & Foreground Overlays:** Star favorite presets (`OK ★` in Settings) and cycle **All** or **★ Favorites** on strong beats/breaks with 1.4s FBO crossfades, plus optional **Triggered Scope**, **Bottom Spectrum**, **Corner VU + Goniometer**, **Melody + Stem HUD**, or **Sync Timeline Debug** overlays over any of the 37 visualizers (plus `tools/eval_reactivity.py` for automated multi-genre A/V sync & contrast scoring).
-- **10 Curated Color Palettes + 6 WLED/LedFx Strip Patterns:** Switch between **Center Spectrum**, **Beat Waterfall**, **Bass + Sparkle**, **Dual Stereo VU**, **Chord Mood Wash**, and **Melody + Stems** alongside 10 color palettes applied simultaneously to OpenGL shaders and WS2812B LEDs.
+- **10 Curated Color Palettes + 7 WLED/LedFx Strip Patterns:** Switch between **Center Spectrum**, **Beat Waterfall**, **Bass + Sparkle**, **Dual Stereo VU**, **Chord Mood Wash**, **Melody + Stems**, and **Screen Ambilight** (sampling the live `16×9` GPU framebuffer probe for real-time screen-matched colors even in native `.milk`/`.avs`) alongside 10 color palettes applied simultaneously to OpenGL shaders and WS2812B LEDs.
 - **Turntable Bluetooth Wizard (`BT_SCAN` / `BT_PAIR` / `BT_FORGET`):** Scans nearby Bluetooth emitters from the Pi Zero W, pairs/connects with `OK`, and forgets old devices with `◀` — no SSH required after setup.
 - **In-App LED Strip Tuning (`LED_CFG`):** Adjust LED mode (`Reactive` / `Warm Ambient` / `Off`), brightness (`0–255`), and strip length (`10–300`) directly from the TV remote; saved automatically to `/etc/vinyl-bridge.conf`.
 - **A/V Sync Offset (`-200ms` to `+200ms`):** Compensate for soundbar/AVR HDMI latency or TV picture processing delay in `10ms` steps.

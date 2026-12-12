@@ -177,6 +177,23 @@ Java_com_vinylviz_AvsBridge_nativeRenderRgba(
 }
 
 JNIEXPORT void JNICALL
+Java_com_vinylviz_AvsBridge_nativeSetMouse(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr, jfloat x, jfloat y, jboolean down
+) {
+#if HAVE_LIBAVS
+    if (!ptr) return;
+    auto* holder = reinterpret_cast<AvsHolder*>(ptr);
+    std::lock_guard<std::mutex> lock(holder->renderMu);
+    if (holder->avs) {
+        avs_input_mouse_pos_set(holder->avs, static_cast<double>(x), static_cast<double>(y));
+        avs_input_mouse_button_set(holder->avs, 0u, down == JNI_TRUE);
+    }
+#else
+    (void)ptr; (void)x; (void)y; (void)down;
+#endif
+}
+
+JNIEXPORT void JNICALL
 Java_com_vinylviz_AvsBridge_nativeDestroy(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
 #if HAVE_LIBAVS
     if (!ptr) return;

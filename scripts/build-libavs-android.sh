@@ -299,6 +299,11 @@ if "(uint32_t)this->" in vdtxt:
              .replace("uint32_t presegsize = ", "uintptr_t presegsize = ")
     )
     vd.write_text(vdtxt)
+
+aud = root / "avs" / "vis_avs" / "audio.cpp"
+audtxt = aud.read_text()
+if '    printf("set: %ld\\n", end_time_samples);' in audtxt:
+    aud.write_text(audtxt.replace('    printf("set: %ld\\n", end_time_samples);', '    // printf("set: %ld\\n", end_time_samples);'))
 PY
 
 # 4. Generate standalone CMakeLists.txt for building libavs (Android ARM/x86) + host test

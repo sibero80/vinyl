@@ -31,19 +31,26 @@ class ProjectMBridge(context: Context) {
     }
 
     private val presetFiles: List<File>
-    private val textureDir: File
+    private val textureDirs: List<String>
+    private val failedIndices = HashSet<Int>()
+    @Volatile var skippedFailedCount = 0
+        private set
     @Volatile private var nativePtr = 0L
     @Volatile var presetIndex = 0
         private set
     @Volatile private var pendingLoadIdx = -1
+    @Volatile private var pendingSmooth = true
     private var curWidth = 1280
     private var curHeight = 720
+    private var lastSyncFps = -1
+    private var lastSyncSens = -1f
+    private var lastSyncHardCut = false
 
     init {
-        textureDir = File(context.filesDir, "milkdrop_textures").apply { mkdirs() }
+        val texDir = File(context.filesDir, "milkdrop_textures").apply { mkdirs() }
         val texNames = context.assets.list("milkdrop_textures") ?: emptyArray()
         for (tex in texNames) {
-            val out = File(textureDir, tex)
+            val out = File(texDir, tex)
             if (!out.exists()) {
                 try {
                     context.assets.open("milkdrop_textures/$tex").use { inp ->
@@ -52,9 +59,22 @@ class ProjectMBridge(context: Context) {
                 } catch (_: Throwable) {}
             }
         }
+        val tDirs = ArrayList<String>()
+        if ((texDir.list()?.size ?: 0) > 0) tDirs.add(texDir.absolutePath)
+        listOfNotNull(
+            context.getExternalFilesDir("milkdrop_textures"),
+            File("/sdcard/VinylViz/milkdrop_textures")
+        ).forEach { extra ->
+            try {
+                if (extra.exists() && extra.isDirectory) tDirs.add(extra.absolutePath)
+            } catch (_: Throwable) {}
+        }
+        textureDirs = tDirs
+
         val dir = File(context.filesDir, "milkdrop").apply { mkdirs() }
         val names = context.assets.list("milkdrop")?.sorted() ?: emptyList()
         val list = ArrayList<File>(names.size)
+        val seenNames = HashSet<String>(names.size)
         for (name in names) {
             if (!name.endsWith(".milk", ignoreCase = true)) continue
             val out = File(dir, name)
@@ -64,6 +84,23 @@ class ProjectMBridge(context: Context) {
                 }
             }
             list.add(out)
+            seenNames.add(name.lowercase())
+        }
+        // Append optional user-dropped .milk packs from app external storage or /sdcard/VinylViz/milkdrop
+        listOfNotNull(
+            context.getExternalFilesDir("milkdrop"),
+            File("/sdcard/VinylViz/milkdrop")
+        ).forEach { userDir ->
+            try {
+                if (userDir.exists() && userDir.isDirectory) {
+                    userDir.listFiles()
+                        ?.filter { it.isFile && it.name.endsWith(".milk", ignoreCase = true) }
+                        ?.sortedBy { it.name.lowercase() }
+                        ?.forEach { f ->
+                            if (seenNames.add(f.name.lowercase())) list.add(f)
+                        }
+                }
+            } catch (_: Throwable) {}
         }
         presetFiles = list
     }
@@ -80,12 +117,14 @@ class ProjectMBridge(context: Context) {
     fun setPresetIndex(idx: Int) {
         if (presetFiles.isEmpty()) return
         presetIndex = idx.mod(presetFiles.size)
+        pendingSmooth = true
         pendingLoadIdx = presetIndex
     }
 
     fun stepPreset(dir: Int) {
         if (presetFiles.isEmpty()) return
         presetIndex = (presetIndex + dir + presetFiles.size) % presetFiles.size
+        pendingSmooth = true
         pendingLoadIdx = presetIndex
     }
 
@@ -96,8 +135,8 @@ class ProjectMBridge(context: Context) {
         if (nativePtr == 0L) {
             nativePtr = nativeCreate(curWidth, curHeight)
             if (nativePtr != 0L) {
-                if ((textureDir.list()?.size ?: 0) > 0) {
-                    nativeSetTexturePath(nativePtr, textureDir.absolutePath)
+                if (textureDirs.isNotEmpty()) {
+                    nativeSetTexturePaths(nativePtr, textureDirs.toTypedArray())
                 }
                 if (presetFiles.isNotEmpty()) {
                     nativeLoadPreset(nativePtr, presetFiles[presetIndex.mod(presetFiles.size)].absolutePath, false)
@@ -120,6 +159,32 @@ class ProjectMBridge(context: Context) {
         if (ptr != 0L) nativeAddPcm16(ptr, pcm, frames)
     }
 
+    fun syncParams(fps: Int, onsetSensitivity: Float, hardCutEnabled: Boolean) {
+        val ptr = nativePtr
+        if (ptr == 0L) return
+        val clampedFps = fps.coerceIn(24, 120)
+        val sens = (1.15f * onsetSensitivity).coerceIn(0.4f, 2.8f)
+        if (kotlin.math.abs(clampedFps - lastSyncFps) >= 3 ||
+            kotlin.math.abs(sens - lastSyncSens) >= 0.05f ||
+            hardCutEnabled != lastSyncHardCut
+        ) {
+            lastSyncFps = clampedFps
+            lastSyncSens = sens
+            lastSyncHardCut = hardCutEnabled
+            nativeSetParams(ptr, clampedFps, sens, hardCutEnabled)
+        }
+    }
+
+    fun updateMelodyTouch(melodyPan: Float, melodyPitch: Float, melodyOnset: Float, melodyStrength: Float) {
+        val ptr = nativePtr
+        if (ptr == 0L) return
+        val active = melodyStrength > 0.35f
+        val onset = melodyOnset > 0.55f
+        val x = (melodyPan * 0.42f + 0.5f).coerceIn(0.08f, 0.92f)
+        val y = (0.15f + melodyPitch * 0.70f).coerceIn(0.10f, 0.90f)
+        nativeTouchMelody(ptr, x, y, onset, active)
+    }
+
     fun renderFrame(fboId: Int, width: Int, height: Int) {
         if (!nativeLoaded) return
         if (nativePtr == 0L) initOnGlThread(width, height)
@@ -133,9 +198,23 @@ class ProjectMBridge(context: Context) {
         val loadIdx = pendingLoadIdx
         if (loadIdx >= 0 && loadIdx < presetFiles.size) {
             pendingLoadIdx = -1
-            nativeLoadPreset(ptr, presetFiles[loadIdx].absolutePath, true)
+            nativeLoadPreset(ptr, presetFiles[loadIdx].absolutePath, pendingSmooth)
         }
         nativeRenderFrame(ptr, fboId)
+        if (nativePollPresetFailed(ptr) && presetFiles.size > 1) {
+            failedIndices.add(presetIndex.mod(presetFiles.size))
+            skippedFailedCount++
+            if (failedIndices.size < presetFiles.size) {
+                var nextIdx = (presetIndex + 1) % presetFiles.size
+                for (tries in 0 until presetFiles.size) {
+                    if (nextIdx !in failedIndices) break
+                    nextIdx = (nextIdx + 1) % presetFiles.size
+                }
+                presetIndex = nextIdx
+                pendingSmooth = false
+                pendingLoadIdx = nextIdx
+            }
+        }
     }
 
     fun destroy() {
@@ -148,7 +227,10 @@ class ProjectMBridge(context: Context) {
     private external fun nativeResize(ptr: Long, width: Int, height: Int)
     private external fun nativeAddPcm16(ptr: Long, pcm: ShortArray, frames: Int)
     private external fun nativeRenderFrame(ptr: Long, fboId: Int)
-    private external fun nativeSetTexturePath(ptr: Long, dirPath: String)
+    private external fun nativeSetTexturePaths(ptr: Long, dirs: Array<String>)
+    private external fun nativePollPresetFailed(ptr: Long): Boolean
+    private external fun nativeSetParams(ptr: Long, fps: Int, beatSens: Float, hardCut: Boolean)
+    private external fun nativeTouchMelody(ptr: Long, x: Float, y: Float, onset: Boolean, active: Boolean)
     private external fun nativeLoadPreset(ptr: Long, path: String, smooth: Boolean)
     private external fun nativeDestroy(ptr: Long)
 }

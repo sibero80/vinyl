@@ -289,7 +289,6 @@ class VisualizerRenderer(
     private var pmTex = 0
     private var avsFbo = 0
     private var avsTex = 0
-    private val avsRgbaBuf = ByteBuffer.allocateDirect(AVS_W * AVS_H * 4)
     private var probeFbo = 0
     private var probeTex = 0
     private val probePbo = IntArray(2)
@@ -1034,26 +1033,31 @@ class VisualizerRenderer(
         val tintG = 1f
         val tintB = (1f - tintWarm).coerceIn(0.90f, 1.12f)
 
+        val needAmbilight = (ledMapper.patternIndex == 6 && !isBenchmarking)
         if (activePreset == AVS_PRESET_INDEX && avs != null && AvsBridge.nativeLoaded && avsFbo != 0) {
             val needProbe = tracePendingFile != null || isTracing || overlayMode == 5
             val isBeat = metrics.kick > 0.45f || metrics.beat > 0.65f
-            avsRgbaBuf.rewind()
-            if (avs.renderToRgba(avsRgbaBuf, AVS_W, AVS_H, isBeat)) {
-                avsRgbaBuf.rewind()
+            val mouseX = (metrics.melodyPan * 0.45f + 0.5f).coerceIn(0.05f, 0.95f)
+            val mouseY = (1f - metrics.melodyPitch).coerceIn(0.05f, 0.95f)
+            val mouseDown = metrics.melodyOnset > 0.50f
+            val freshBuf = avs.requestFrameAndGetFront(AVS_W, AVS_H, isBeat, mouseX, mouseY, mouseDown)
+            if (freshBuf != null) {
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, avsTex)
                 GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
                 GLES30.glTexSubImage2D(
                     GLES30.GL_TEXTURE_2D, 0, 0, 0, AVS_W, AVS_H,
-                    GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, avsRgbaBuf
+                    GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, freshBuf
                 )
                 GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
             }
             val t2Ns = System.nanoTime()
-            if (needProbe) {
+            if (needProbe || needAmbilight) {
                 sampleVisualProbe(avsFbo, AVS_W, AVS_H)
-                recordTimelineSample(metrics)
-                tickReactivityTrace(frameNs, dtSec, activePreset, metrics)
+                if (needProbe) {
+                    recordTimelineSample(metrics)
+                    tickReactivityTrace(frameNs, dtSec, activePreset, metrics)
+                }
             }
             blitFboToScreen(avsFbo, avsTex, AVS_W, AVS_H, smoothMix, ambientDim, tintR, tintG, tintB)
             val t3Ns = System.nanoTime()
@@ -1070,9 +1074,17 @@ class VisualizerRenderer(
         }
 
         if (activePreset == PROJECTM_PRESET_INDEX && projectM != null && ProjectMBridge.nativeLoaded) {
+            projectM.syncParams(
+                currentFps.toInt().coerceAtLeast(30),
+                engine.analyzer.onsetSensitivity,
+                autoCycleMode == 1 || autoCycleMode == 3
+            )
+            projectM.updateMelodyTouch(
+                metrics.melodyPan, metrics.melodyPitch, metrics.melodyOnset, metrics.melodyStrength
+            )
             val needProbe = tracePendingFile != null || isTracing || overlayMode == 5
             val needCompose = smoothMix > 0.001f || ambientDim < 0.998f || (timbreColorEnabled && !isBenchmarking)
-            if (screenW <= PM_FBO_W && !needCompose && overlayMode == 0 && !needProbe) {
+            if (screenW <= PM_FBO_W && !needCompose && overlayMode == 0 && !needProbe && !needAmbilight) {
                 // Direct-to-FBO-0 at 540p
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                 GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateDefaultColor, 0)
@@ -1089,10 +1101,12 @@ class VisualizerRenderer(
                 GLES30.glDisable(GLES30.GL_BLEND)
                 GLES30.glDisable(GLES30.GL_DEPTH_TEST)
                 GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-                if (needProbe) {
+                if (needProbe || needAmbilight) {
                     sampleVisualProbe(pmFbo, PM_FBO_W, PM_FBO_H)
-                    recordTimelineSample(metrics)
-                    tickReactivityTrace(frameNs, dtSec, activePreset, metrics)
+                    if (needProbe) {
+                        recordTimelineSample(metrics)
+                        tickReactivityTrace(frameNs, dtSec, activePreset, metrics)
+                    }
                 }
                 blitFboToScreen(pmFbo, pmTex, PM_FBO_W, PM_FBO_H, smoothMix, ambientDim, tintR, tintG, tintB)
                 if (overlayMode in 1..5 && !isBenchmarking) {
@@ -1204,12 +1218,15 @@ class VisualizerRenderer(
             drawCrtVectorBeam(pal, metrics, texBytes)
         }
 
-        // Pass 2: Probe (when tracing or Timeline overlay active) + Blit FBO to framebuffer 0
+        // Pass 2: Probe (when tracing, Timeline overlay, or Screen Ambilight LEDs active) + Blit FBO
         val t2Ns = System.nanoTime()
-        if (tracePendingFile != null || isTracing || overlayMode == 5) {
+        val needTraceProbe = tracePendingFile != null || isTracing || overlayMode == 5
+        if (needTraceProbe || needAmbilight) {
             sampleVisualProbe(targetFbo, activeFboWidth, activeFboHeight)
-            recordTimelineSample(metrics)
-            tickReactivityTrace(frameNs, dtSec, activePreset, metrics)
+            if (needTraceProbe) {
+                recordTimelineSample(metrics)
+                tickReactivityTrace(frameNs, dtSec, activePreset, metrics)
+            }
         }
         blitFboToScreen(targetFbo, targetTex, activeFboWidth, activeFboHeight, smoothMix, ambientDim, tintR, tintG, tintB)
         val t3Ns = System.nanoTime()
@@ -1744,6 +1761,7 @@ class VisualizerRenderer(
                     visCentroidY = 0.5f
                 }
                 probeInitialized = true
+                ledMapper.updateScreenRgb16x9(prevProbeRgb)
             }
         }
 
@@ -2838,34 +2856,46 @@ void main() {
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """,
-    // 3: WMP Fire Storm (Kick flame roar + Snare white ember + rising Melody fireball)
+    // 3: WMP Fire Storm (MIT now-playing XP feathered striations + Kick roar + Snare ember + Melody fireball)
     COMMON_HEADER + """
 void main() {
     vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
-    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.76;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.75;
     float kick = uOnsets.x;
     float snare = uOnsets.y;
 
     float spec = fft(abs(vUv.x - 0.5) * 2.0);
-    float w = abs(waveL(vUv.x)) * (0.20 + 0.35 * kick);
-    float flameBase = smoothstep(0.20 + spec * 0.45 + w + kick * 0.22, 0.0, vUv.y);
+    float colPx = floor(vUv.x * 240.0);
+    float colHash = fract(sin(colPx * 0.713 + floor(uTime * 18.0) * 0.19) * 257.3);
+    float w = abs(waveL(vUv.x)) * (0.18 + 0.34 * kick);
+    float h = clamp(0.10 + spec * 0.50 + w + kick * 0.24, 0.04, 0.92);
+    float fill = smoothstep(h + 0.02, h - 0.06, vUv.y);
+    float reach = h + colHash * (0.08 + 0.30 * spec + 0.14 * snare);
+    float feather = smoothstep(reach + 0.02, h, vUv.y) * (1.0 - fill) * (0.45 + 0.55 * colHash);
     float tongue = 0.5 + 0.5 * sin(vUv.x * 34.0 + uTime * 5.0 + sin(vUv.y * 12.0 - uTime * 7.0));
-    float heat = clamp(flameBase * (0.35 + 0.70 * tongue) + kick * 0.75 * (1.0 - vUv.y), 0.0, 1.0);
+    float heat = clamp(fill * (0.40 + 0.65 * tongue) + feather * 0.85 + kick * 0.65 * (1.0 - vUv.y), 0.0, 1.0);
 
     vec3 fireCol = palCol(heat, heat, mix(0.95, heat * 1.45, uPalMix));
     vec3 ember = palCol(0.95, 0.95, 1.35) * snare * exp(-abs(vUv.y - 0.45) * 6.0) * (0.4 + 0.6 * tongue);
     vec3 mel = melodyOrb(p, vec3(1.0, 0.94, 0.72));
-    fragColor = vec4(clamp(max(prevCol * 0.84, fireCol * 0.88) + ember + mel, 0.0, 1.0), 1.0);
+    fragColor = vec4(clamp(max(prevCol * 0.84, fireCol * 0.90) + ember + mel, 0.0, 1.0), 1.0);
 }
 """,
-    // 4: WMP Ocean Mist (Kick swell surge + Snare horizon lightning + Melody moonlight orb)
+    // 4: WMP Ocean Mist (XP per-column feathered silhouette + Kick swell + Snare horizon lightning + Melody orb)
     COMMON_HEADER + """
 void main() {
     highp vec2 uv = vUv;
     vec2 p = (uv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
-    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.76;
+    vec3 prevCol = texture(uPrev, vPrevUv).rgb * 0.75;
     float kick = uOnsets.x;
     float snare = uOnsets.y;
+
+    float spec = fft(clamp(pow(max(uv.x, 0.001), 1.15), 0.0, 1.0));
+    float colPx = floor(uv.x * 260.0);
+    float colHash = fract(sin(colPx * 0.831 + uTime * 0.15) * 257.3);
+    float silH = clamp(0.12 + spec * 0.48 + 0.18 * kick, 0.05, 0.88);
+    float silFill = smoothstep(silH + 0.02, silH - 0.05, uv.y) * (0.30 + 0.50 * kick);
+    float silFeather = smoothstep(silH + colHash * (0.10 + 0.28 * spec), silH, uv.y) * (0.40 + 0.60 * colHash) * (0.35 + 0.70 * snare);
 
     float y0 = 0.24 + 0.10 * sin(uv.x * 5.0 + uTime * 0.9) + waveL(uv.x) * (0.14 + kick * 0.28);
     float y1 = 0.50 + 0.12 * cos(uv.x * 7.0 - uTime * 1.1) + waveR(uv.x) * (0.14 + snare * 0.24);
@@ -2875,9 +2905,9 @@ void main() {
     float g1 = (0.0042 / (abs(uv.y - y1) + 0.0028)) * (0.45 + 1.15 * snare);
     float g2 = (0.0032 / (abs(uv.y - y2) + 0.0028)) * (0.40 + 0.95 * uOnsets.z);
 
-    vec3 mist = palCol(0.05, 0.15, 1.05) * g0 * 0.65
-              + palCol(0.50, 0.55, 1.15) * g1 * 0.65
-              + palCol(0.95, 0.90, 1.20) * g2 * 0.55;
+    vec3 mist = palCol(0.05, 0.15, 1.05) * (g0 * 0.60 + silFill)
+              + palCol(0.50, 0.55, 1.15) * (g1 * 0.60 + silFeather * 0.65)
+              + palCol(0.95, 0.90, 1.25) * (g2 * 0.50 + silFeather * 0.35);
     vec3 mel = melodyOrb(p, palCol(0.75, clamp(0.6 + 0.4 * uMelody.x, 0.0, 1.0), 1.3));
     fragColor = vec4(clamp(prevCol + mist + mel, 0.0, 1.0), 1.0);
 }
@@ -3760,7 +3790,7 @@ void main() {
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """,
-    // 31: Winamp: Geiss Vector Plasma (adapted from BSD 3-Clause geissomatik/geiss)
+    // 31: Winamp: Geiss Vector Plasma (10 classic Geiss warp maps + 4 waveforms, BSD 3-Clause geissomatik/geiss)
     COMMON_HEADER + """
 void main() {
     vec2 p = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
@@ -3769,25 +3799,64 @@ void main() {
     float kick = uOnsets.x;
     float snare = uOnsets.y;
 
-    // Authentic Geiss GenerateChunkOfNewMap petal/crystal polar warp on feedback buffer
-    float petalMode = mod(floor(uTime * 0.14), 3.0);
-    float scale1 = 0.986 - 0.034 * kick - 0.010 * r;
-    if (petalMode < 0.5) {
-        scale1 += 0.018 * sin(ang * 5.0 + uTime * 0.45);
-    } else if (petalMode < 1.5) {
-        scale1 -= 0.016 * abs(cos(p.y * 8.0 - uTime * 0.6));
+    // 10 classic Ryan Geiss GenerateChunkOfNewMap() vector warp transforms
+    float gMode = mod(floor(uTime * 0.08), 10.0);
+    float scale1 = 0.986 - 0.032 * kick;
+    float rot = 0.012 + 0.028 * snare;
+    if (gMode < 0.5) {
+        scale1 = 0.986 - 0.030 * kick + 0.020 * sin(ang * 5.0 + uTime * 0.45);
+    } else if (gMode < 1.5) {
+        scale1 = 0.982 - 0.030 * kick - p.y * p.y * 0.24; // horizontal tunnel
+        rot = 0.004 * sin(uTime * 0.4);
+    } else if (gMode < 2.5) {
+        scale1 = 0.982 - 0.030 * kick - p.x * p.x * 0.16; // vertical tunnel
+        rot = -0.004 * cos(uTime * 0.4);
+    } else if (gMode < 3.5) {
+        scale1 = 1.015 - 0.034 * kick - r * sqrt(max(r, 0.001)) * 0.16; // continuous black hole
+        rot = 0.018 + 0.022 * snare;
+    } else if (gMode < 4.5) {
+        scale1 = 0.96 - 0.025 * kick + 0.035 * cos(p.y * 10.0 - uTime * 0.6); // split-world cosine warp
+        rot = 0.025 * sin(p.x * 8.0 + uTime * 0.4);
+    } else if (gMode < 5.5) {
+        float band = floor(mod(r * 18.0, 4.0));
+        scale1 = 0.975 - 0.030 * kick - band * 0.016; // concentric phonic rings
+    } else if (gMode < 6.5) {
+        scale1 = 1.025 - 0.034 * kick - 0.16 * r; // inward/outward vortex
+        rot = 0.026 + 0.030 * snare;
+    } else if (gMode < 7.5) {
+        float dx = floor(abs(p.x) * 8.0);
+        float dy = floor(abs(p.y) * 8.0);
+        scale1 = 0.965 - 0.026 * kick - (dx + dy) * 0.004; // diced crystal grid
+    } else if (gMode < 8.5) {
+        scale1 = 0.972 - 0.030 * kick + 0.026 * sin(sqrt(max(r, 0.001)) * 18.0 - uTime * 1.4); // radial wave
     } else {
-        scale1 += 0.015 * sin(r * 14.0 - uTime * 1.1);
+        rot = 0.020 + 0.018 * sin(ang * 3.0 + uTime * 0.5) + 0.032 * snare; // 3-fold petal swirl
     }
-    float rot = 0.016 + 0.012 * sin(ang * 3.0 + uTime * 0.5) + 0.032 * snare;
     float cr = cos(rot), sr = sin(rot);
     vec2 wp = vec2(p.x * cr - p.y * sr, p.x * sr + p.y * cr) * scale1;
     vec2 geissUv = clamp(wp / vec2(uRes.x / uRes.y, 1.0) + 0.5, 0.002, 0.998);
-    vec3 prev = texture(uPrev, mix(vPrevUv, geissUv, 0.72)).rgb * 0.79;
+    vec3 prev = texture(uPrev, mix(vPrevUv, geissUv, 0.76)).rgb * 0.79;
 
-    // Classic Geiss crisp center horizontal waveform + beat core flash
-    float w = waveL(vUv.x) * (0.28 + 0.25 * kick) + waveR(1.0 - vUv.x) * 0.14;
-    float scope = smoothstep(0.016 + 0.010 * snare, 0.0, abs(p.y - w)) * (0.45 + 1.15 * snare + 0.70 * kick);
+    // 4 classic Geiss center waveform drawings (scope, circular, twin rails, XY cross)
+    float wMode = mod(floor(uTime * 0.11), 4.0);
+    float wDist = 1.0;
+    if (wMode < 0.5) {
+        float w = waveL(vUv.x) * (0.28 + 0.25 * kick) + waveR(1.0 - vUv.x) * 0.14;
+        wDist = abs(p.y - w);
+    } else if (wMode < 1.5) {
+        float wAng = fract(ang / 6.2831853 + 0.5);
+        float w = waveL(wAng) * (0.14 + 0.16 * kick);
+        wDist = abs(r - (0.24 + w));
+    } else if (wMode < 2.5) {
+        float w1 = 0.18 + waveL(vUv.x) * (0.18 + 0.16 * kick);
+        float w2 = -0.18 + waveR(vUv.x) * (0.18 + 0.16 * snare);
+        wDist = min(abs(p.y - w1), abs(p.y - w2));
+    } else {
+        float w1 = waveL(vUv.x) * (0.24 + 0.22 * kick);
+        float w2 = waveR(vUv.y) * (0.24 + 0.22 * snare);
+        wDist = min(abs(p.y - w1), abs(p.x - w2));
+    }
+    float scope = smoothstep(0.016 + 0.010 * snare, 0.0, wDist) * (0.45 + 1.15 * snare + 0.70 * kick);
     float spark = exp(-r * (14.0 - 7.0 * kick)) * (0.04 + 1.25 * kick * kick);
     float palShift = fract(ang / 6.2831853 + r * 0.5 + uTime * 0.06);
     vec3 draw = palCol(palShift, clamp(scope + spark, 0.0, 1.0), 1.35) * (scope + spark);

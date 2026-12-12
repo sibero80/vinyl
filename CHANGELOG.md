@@ -2,6 +2,16 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [4.1.0] - 2026-12-12
+### Added & Improved
+- **7th WS2812B LED Pattern — `Screen Ambilight` (`LedColorMapper.kt`, `VisualizerRenderer.kt`):** Samples the async `16×9` GPU framebuffer probe across all 37 presets (including native MilkDrop `.milk` and Winamp AVS `.avs`) with weighted center sampling, chroma lift, and Kick/Snare brightness modulation so LED strips match live screen colors in real time.
+- **Async Background Render Worker for `libavs` (`AvsBridge.kt`, `avs_jni.cpp`):** Moves CPU-side `avs_render_frame()` execution onto a dedicated double-buffered `VinylAvsRender` thread so OpenGL keeps locked at 60 FPS, adds HPSS Main Melody (`melodyPan`, `melodyPitch`, `melodyOnset`) → `avs_input_mouse_pos_set` / button steering, silences noisy upstream stdout logging, and scans custom `/sdcard/VinylViz/avs/` + external storage preset folders.
+- **Hardened Native `libprojectM-4` Engine (`projectm_jni.cpp`, `ProjectMBridge.kt`):** Wires `projectm_set_preset_switch_failed_event_callback` to auto-skip broken `.milk` shaders, syncs `projectm_set_fps` / `projectm_set_beat_sensitivity` / `projectm_set_hard_cut_enabled` live with DSP & Auto-Cycle state, drives optional `projectm_touch` / `projectm_touch_drag` blobs from Main Melody onsets, and loads custom `.milk` / textures from `/sdcard/VinylViz/milkdrop*/`.
+- **Expanded 10-Map Geiss, WMP Feathered Striations & CAVA Soft-Knee Compressor (`VisualizerRenderer.kt`, `AudioAnalyzer.kt`):**
+  - Expanded `#32 Winamp: Geiss Vector Plasma` from 3 to **10 classic warp maps** (tunnels, black hole, phonic rings, crystal dice, split-world cosine, petal swirls) + **4 rotating waveform shapes**.
+  - Added MIT `now-playing` per-column feathered vertical striations to `#4 WMP: Fire Storm` and `#5 WMP: Ocean Mist`.
+  - Added CAVA soft-knee spectrum compressor (`x * 1.62 / (0.62 + x)`, disabled in *Studio Accurate*) to keep compressed hot masters crisp while preserving full dynamics on quiet vinyl.
+
 ## [4.0.0] - 2026-12-12
 ### Added
 - **Native Winamp AVS Engine (`libavs.so` / `AvsBridge.kt` / `avs_jni.cpp`, Preset #36):**

@@ -3,7 +3,10 @@
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
 #include <android/log.h>
+#include <atomic>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #ifndef HAVE_PROJECTM
 #define HAVE_PROJECTM 0
@@ -20,7 +23,17 @@
 struct PMHolder {
     projectm_handle handle = nullptr;
     std::mutex mu;
+    std::atomic<bool> presetFailed{false};
+    bool touchActive = false;
 };
+
+static void on_preset_switch_failed(const char* preset_filename, const char* message, void* user_data) {
+    LOGE("MilkDrop preset failed (%s): %s", preset_filename ? preset_filename : "?", message ? message : "unknown");
+    auto* holder = static_cast<PMHolder*>(user_data);
+    if (holder) {
+        holder->presetFailed.store(true, std::memory_order_relaxed);
+    }
+}
 
 static void* resolve_gl_proc(const char* name, void* /*user_data*/) {
     void* p = reinterpret_cast<void*>(eglGetProcAddress(name));
@@ -52,11 +65,15 @@ Java_com_vinylviz_ProjectMBridge_nativeCreate(JNIEnv* /*env*/, jobject /*thiz*/,
     projectm_set_aspect_correction(h, true);
     projectm_set_preset_locked(h, true);
     projectm_set_soft_cut_duration(h, 1.0);
+    projectm_set_hard_cut_duration(h, 15.0);
+    projectm_set_hard_cut_sensitivity(h, 1.8f);
     projectm_set_beat_sensitivity(h, 1.2f);
+    projectm_set_preset_start_clean(h, false);
     LOGI("projectM v4 created (%dx%d)", width, height);
 
     auto* holder = new PMHolder();
     holder->handle = h;
+    projectm_set_preset_switch_failed_event_callback(h, on_preset_switch_failed, holder);
     return reinterpret_cast<jlong>(holder);
 #else
     (void)width;
@@ -118,22 +135,91 @@ Java_com_vinylviz_ProjectMBridge_nativeRenderFrame(JNIEnv* /*env*/, jobject /*th
 }
 
 JNIEXPORT void JNICALL
-Java_com_vinylviz_ProjectMBridge_nativeSetTexturePath(JNIEnv* env, jobject /*thiz*/, jlong ptr, jstring dirPath) {
+Java_com_vinylviz_ProjectMBridge_nativeSetTexturePaths(JNIEnv* env, jobject /*thiz*/, jlong ptr, jobjectArray dirs) {
 #if HAVE_PROJECTM
-    if (!ptr || !dirPath) return;
+    if (!ptr || !dirs) return;
     auto* holder = reinterpret_cast<PMHolder*>(ptr);
-    const char* cdir = env->GetStringUTFChars(dirPath, nullptr);
-    if (cdir) {
+    jsize n = env->GetArrayLength(dirs);
+    std::vector<std::string> owned;
+    owned.reserve(static_cast<size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        auto jstr = static_cast<jstring>(env->GetObjectArrayElement(dirs, i));
+        if (!jstr) continue;
+        const char* c = env->GetStringUTFChars(jstr, nullptr);
+        if (c) {
+            owned.emplace_back(c);
+            env->ReleaseStringUTFChars(jstr, c);
+        }
+        env->DeleteLocalRef(jstr);
+    }
+    if (!owned.empty()) {
+        std::vector<const char*> ptrs;
+        ptrs.reserve(owned.size());
+        for (const auto& s : owned) ptrs.push_back(s.c_str());
         std::lock_guard<std::mutex> lock(holder->mu);
         if (holder->handle) {
-            const char* paths[1] = { cdir };
-            projectm_set_texture_search_paths(holder->handle, paths, 1);
-            LOGI("MilkDrop texture search path set: %s", cdir);
+            projectm_set_texture_search_paths(holder->handle, ptrs.data(), ptrs.size());
+            LOGI("MilkDrop texture search paths set (%zu dirs)", ptrs.size());
         }
-        env->ReleaseStringUTFChars(dirPath, cdir);
     }
 #else
-    (void)env; (void)ptr; (void)dirPath;
+    (void)env; (void)ptr; (void)dirs;
+#endif
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_vinylviz_ProjectMBridge_nativePollPresetFailed(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
+#if HAVE_PROJECTM
+    if (!ptr) return JNI_FALSE;
+    auto* holder = reinterpret_cast<PMHolder*>(ptr);
+    return holder->presetFailed.exchange(false, std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
+#else
+    (void)ptr;
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT void JNICALL
+Java_com_vinylviz_ProjectMBridge_nativeSetParams(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr, jint fps, jfloat beatSens, jboolean hardCut) {
+#if HAVE_PROJECTM
+    if (!ptr) return;
+    auto* holder = reinterpret_cast<PMHolder*>(ptr);
+    std::lock_guard<std::mutex> lock(holder->mu);
+    if (holder->handle) {
+        projectm_set_fps(holder->handle, static_cast<int32_t>(fps));
+        projectm_set_beat_sensitivity(holder->handle, beatSens);
+        projectm_set_hard_cut_enabled(holder->handle, hardCut == JNI_TRUE);
+    }
+#else
+    (void)ptr; (void)fps; (void)beatSens; (void)hardCut;
+#endif
+}
+
+JNIEXPORT void JNICALL
+Java_com_vinylviz_ProjectMBridge_nativeTouchMelody(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr, jfloat x, jfloat y, jboolean onset, jboolean active
+) {
+#if HAVE_PROJECTM
+    if (!ptr) return;
+    auto* holder = reinterpret_cast<PMHolder*>(ptr);
+    std::lock_guard<std::mutex> lock(holder->mu);
+    if (!holder->handle) return;
+    if (active != JNI_TRUE) {
+        if (holder->touchActive) {
+            projectm_touch_destroy_all(holder->handle);
+            holder->touchActive = false;
+        }
+        return;
+    }
+    if (onset == JNI_TRUE || !holder->touchActive) {
+        projectm_touch_destroy_all(holder->handle);
+        projectm_touch(holder->handle, x, y, 1, PROJECTM_TOUCH_TYPE_RADIAL_BLOB);
+        holder->touchActive = true;
+    } else {
+        projectm_touch_drag(holder->handle, x, y, 1);
+    }
+#else
+    (void)ptr; (void)x; (void)y; (void)onset; (void)active;
 #endif
 }
 
