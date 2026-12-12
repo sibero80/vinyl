@@ -8,9 +8,10 @@ android-tv/local.properties
 *.aab
 *.ap_
 
-# Optional prebuilt native libs (rebuilt via scripts/build-projectm-android.sh)
+# Optional prebuilt native libs (rebuilt via scripts/build-projectm-android.sh & build-libavs-android.sh)
 android-tv/app/src/main/jniLibs/
 .projectm-build/
+.libavs-build/
 
 # Raspberry Pi C build artifacts
 pi-vinyl-bridge/vinyl_bridge

@@ -31,6 +31,7 @@ class ProjectMBridge(context: Context) {
     }
 
     private val presetFiles: List<File>
+    private val textureDir: File
     @Volatile private var nativePtr = 0L
     @Volatile var presetIndex = 0
         private set
@@ -39,6 +40,18 @@ class ProjectMBridge(context: Context) {
     private var curHeight = 720
 
     init {
+        textureDir = File(context.filesDir, "milkdrop_textures").apply { mkdirs() }
+        val texNames = context.assets.list("milkdrop_textures") ?: emptyArray()
+        for (tex in texNames) {
+            val out = File(textureDir, tex)
+            if (!out.exists()) {
+                try {
+                    context.assets.open("milkdrop_textures/$tex").use { inp ->
+                        out.outputStream().use { outp -> inp.copyTo(outp) }
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
         val dir = File(context.filesDir, "milkdrop").apply { mkdirs() }
         val names = context.assets.list("milkdrop")?.sorted() ?: emptyList()
         val list = ArrayList<File>(names.size)
@@ -60,8 +73,14 @@ class ProjectMBridge(context: Context) {
     fun currentPresetDisplayName(): String {
         if (presetFiles.isEmpty()) return "None"
         val raw = presetFiles[presetIndex.mod(presetFiles.size)].nameWithoutExtension
-        val stripped = raw.replace(Regex("^\\d+_"), "")
+        val stripped = raw.replace(Regex("^\\d+_"), "").replace('_', ' ')
         return if (stripped.length > 36) stripped.take(33) + "..." else stripped
+    }
+
+    fun setPresetIndex(idx: Int) {
+        if (presetFiles.isEmpty()) return
+        presetIndex = idx.mod(presetFiles.size)
+        pendingLoadIdx = presetIndex
     }
 
     fun stepPreset(dir: Int) {
@@ -76,8 +95,13 @@ class ProjectMBridge(context: Context) {
         curHeight = height.coerceAtLeast(1)
         if (nativePtr == 0L) {
             nativePtr = nativeCreate(curWidth, curHeight)
-            if (nativePtr != 0L && presetFiles.isNotEmpty()) {
-                nativeLoadPreset(nativePtr, presetFiles[presetIndex.mod(presetFiles.size)].absolutePath, false)
+            if (nativePtr != 0L) {
+                if ((textureDir.list()?.size ?: 0) > 0) {
+                    nativeSetTexturePath(nativePtr, textureDir.absolutePath)
+                }
+                if (presetFiles.isNotEmpty()) {
+                    nativeLoadPreset(nativePtr, presetFiles[presetIndex.mod(presetFiles.size)].absolutePath, false)
+                }
             }
         } else {
             nativeResize(nativePtr, curWidth, curHeight)
@@ -124,6 +148,7 @@ class ProjectMBridge(context: Context) {
     private external fun nativeResize(ptr: Long, width: Int, height: Int)
     private external fun nativeAddPcm16(ptr: Long, pcm: ShortArray, frames: Int)
     private external fun nativeRenderFrame(ptr: Long, fboId: Int)
+    private external fun nativeSetTexturePath(ptr: Long, dirPath: String)
     private external fun nativeLoadPreset(ptr: Long, path: String, smooth: Boolean)
     private external fun nativeDestroy(ptr: Long)
 }

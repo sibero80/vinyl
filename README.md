@@ -65,47 +65,29 @@ LP Turntable ──(BT A2DP @ 44.1kHz)──► Raspberry Pi Zero W / 2 W (BlueA
 
 ## Features & Visualizers
 
-### 29 Hardware-Accelerated OpenGL ES 3.2 Presets
-Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): playback-head-synchronized **2048-point radix-2 FFT** (`23.4 Hz/bin` @ `10.67 ms` hops) DSP pipeline with 28 Hz turntable rumble HPF, gated AGC, pink-noise tilt, temporal-HPSS/HPS **Main Melody tracker** (pitch height, strength, note onset & 1-freq Goertzel stereo pan), peak-picked refractory-gated **Kick / Snare / Hi-Hat** stem detectors, **50 Hz autocorrelation BPM lock**, 12-note chromagram, verse/chorus hype envelope, Newtonian bar gravity, and Monstercat spatial smoothing — paired with `256×1` L1-cached palette LUT textures, `32×18` vertex warp mesh, branchless dihedral kaleidoscope folding, `64×128` spectrogram ring texture, `GL_OES_get_program_binary` shader disk cache, adaptive FBO `projectM` upscaling, async double-buffered PBO reactivity tracing (`tools/eval_reactivity.py`), and pure `MesonHwc2` `DEVICE` hardware scanout.
+### 37 OpenGL ES 3.2 Visualizers & Native Classic Engines (150+ Playable Presets)
+Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): playback-head-synchronized **2048-point radix-2 FFT** (`23.4 Hz/bin` @ `10.67 ms` hops) DSP pipeline with 28 Hz turntable rumble HPF, gated AGC, pink-noise tilt, temporal-HPSS/HPS **Main Melody tracker** (pitch height, strength, note onset & 1-freq Goertzel stereo pan), peak-picked refractory-gated **Kick / Snare / Hi-Hat** stem detectors, **50 Hz autocorrelation BPM lock**, 12-note chromagram, verse/chorus hype envelope, Newtonian bar gravity, and Monstercat spatial smoothing — paired with `256×1` L1-cached palette LUT textures, `32×18` vertex warp mesh, branchless dihedral kaleidoscope folding, `64×128` spectrogram ring texture, `GL_OES_get_program_binary` shader disk cache, adaptive FBO `libprojectM` + `libavs` upscaling, async double-buffered PBO reactivity tracing (`tools/eval_reactivity.py`), and pure `MesonHwc2` `DEVICE` hardware scanout.
 
-| # | Preset | Chromecast `720p HWC` FPS |
-|---:|---|---:|
-| 1 | MilkDrop: Plasma Warp | **59.9 fps** |
-| 2 | WMP: Alchemy Nebula | **60.0 fps** |
-| 3 | WMP: Bars & Waves | **59.9 fps** |
-| 4 | WMP: Fire Storm | **59.9 fps** |
-| 5 | WMP: Ocean Mist | **60.0 fps** |
-| 6 | WMP: Phosphor Scope *(XY line beam)* | **60.0 fps** |
-| 7 | WMP: Battery Kaleidoscope | **59.8 fps** |
-| 8 | WMP: Ambience Liquid | **60.0 fps** |
-| 9 | Winamp: Geiss Classic | **59.9 fps** |
-| 10 | Winamp: AVS 3D Knot *(3D wire Lissajous)* | **60.0 fps** |
-| 11 | Winamp: MilkDrop Mandala | **60.0 fps** |
-| 12 | Winamp: AVS Matrix Spectrum | **59.9 fps** |
-| 13 | MilkDrop: Hyperspace Tunnel | **60.0 fps** |
-| 14 | Vinyl Groove Radial | **60.0 fps** |
-| 15 | GLES 3.2: Compute Galaxy *(4,096 SSBO particles)* | **59.9 fps** |
-| 16 | Locomotion: White Dot Tunnel *(Y2K curved dot-matrix tunnel)* | **59.9 fps** |
-| 17 | Locomotion: Amber Radial Blocks *(Y2K stepped ring tunnel)* | **59.9 fps** |
-| 18 | Pulse: Studio Analyzer *(MiniMeters/Pulse 3-pane goniometer + VU + K/S/H + dB spectrum)* | *60 FPS target (new in v3.2)* |
-| 19 | GLava: Radial Spectrum *(hollow bass ring + 64 radial bars)* | *60 FPS target (new in v3.2)* |
-| 20 | GLMViz: Waterfall Spectrogram *(scrolling 64×128 spectrogram + live trace)* | *60 FPS target (new in v3.2)* |
-| 21 | CRT: Vector Oscilloscope *(OscilloscopeMusic velocity-dwell phosphor XY beam)* | *60 FPS target (new in v3.2)* |
-| 22 | Onset: Rhythm World *(CurioCrafter/vgalizer kick, snare & hi-hat onset layers)* | *60 FPS target (new in v3.2)* |
-| 23 | WhiteCap: 3D Ridge Terrain *(scrolling perspective Joy Division ridge)* | *60 FPS target (new in v3.5)* |
-| 24 | G-Force: FlowField Ribbon *(curl vector fluid trails + harmonic wave)* | *60 FPS target (new in v3.5)* |
-| 25 | Cymatics: Chladni Plate *(standing-wave nodal sand patterns)* | *60 FPS target (new in v3.5)* |
-| 26 | Vinyl: 33⅓ RPM Platter *(rotating LP, grooves, sheen & tonearm)* | *60 FPS target (new in v3.5)* |
-| 27 | Stem: Melody Constellation *(pitch/pan melody comet + Kick/Snare/Hi-Hat stage)* | *60 FPS target (new in v3.6)* |
-| 28 | Stem: 4-Instrument Stage *(reactor + prism + melody orbit & pitch ribbon)* | *60 FPS target (new in v3.6)* |
-| 29 | MilkDrop Native (`libprojectM` v4, 20 `.milk` presets)* | **59.9 fps** |
+| # | Preset | Engine / Notes |
+|---:|---|---|
+| 1–17 | Classics & Y2K Suite | Plasma Warp, WMP Alchemy/Bars/Fire/Ocean/Scope/Battery/Ambience, Geiss Classic, AVS Knot/Matrix, MilkDrop Mandala/Tunnel, Vinyl Radial, Compute Galaxy, Locomotion Tunnels (**59.8–60.0 fps**) |
+| 18–28 | Studio, Physical & Stem Suite | Pulse Studio Analyzer, GLava Radial, GLMViz Waterfall, CRT Oscilloscope, Onset Rhythm World, WhiteCap 3D Ridge, G-Force FlowField, Chladni Plate, Vinyl 33⅓ RPM Platter, Stem Constellation & 4-Instrument Stage |
+| 29 | WMP: Spikes & Amoeba | Ported from MIT `Manaiakalani/now-playing` starburst spikes + organic membrane |
+| 30 | WMP: Particle Sheet | Ported from MIT `Manaiakalani/now-playing` tilted XP magenta→cyan 3D dot sheet |
+| 31 | WMP: Energy Bliss | Clean-room XP Media Center luminous aurora ribbons |
+| 32 | Winamp: Geiss Vector Plasma | Polar petal/crystal warp adapted from BSD 3-Clause `geissomatik/geiss` |
+| 33 | Classic: GOOM Flow | Clean-room GOOM 2k4-inspired spiral tentacle zoom flow |
+| 34 | Winamp 2.x: Classic Analyzer | Authentic 19-band green→yellow→red segmented LED bars + mini scope |
+| 35 | WMP: Classic Suite *(18 sub-presets)* | Unified `now-playing` feedback shader (*Plenoptic*, *Musical Colors*, *Battery*, *Alchemy*, *Ambience*) |
+| 36 | Winamp Native (`libavs`, 20 `.avs` presets)* | Authentic portable WDL-EEL2 + SIMDe NEON engine running classic `.avs` presets |
+| 37 | MilkDrop Native (`libprojectM` v4, 80 `.milk` presets + 64 textures)* | Authentic MilkDrop GLES3 engine w/ Cream of the Crop catalog (**59.9 fps**) |
 
-*\*Preset #29 activates automatically when `libprojectM-4.so` is compiled via `./scripts/build-projectm-android.sh`.*
+*\*Presets #36 and #37 activate automatically when native libraries are compiled via `./scripts/build-libavs-android.sh` and `./scripts/build-projectm-android.sh`.*
 
 ### Smart Playback & TV-Remote Control
 - **Audio Reactivity & DSP Tuning Sub-Menu:** Switch live between 4 curated DSP profiles (**Balanced Vinyl**, **Club Punchy**, **Smooth Ambient**, **Studio Accurate**) or tune Auto Gain (AGC), input gain trim, treble tilt (`0` to `+6 dB/oct`), dB noise floor (`-70` to `-35 dB`), Newtonian gravity falloff, spatial smoothing, onset sensitivity, audio-driven shader motion, rising zero-crossing scope lock, spectral-centroid timbre tinting, vinyl side-end ambient idle, and a **28 Hz turntable rumble HPF** — with real-time AGC, autocorrelation BPM, Key (`C–B`), Hype %, and `K/S/H/M` stem meters.
-- **Favorites (`★`), Beat-Synced Crossfading & Foreground Overlays:** Star favorite presets (`OK ★` in Settings) and cycle **All** or **★ Favorites** on strong beats/breaks with 1.4s FBO crossfades, plus optional **Triggered Scope**, **Bottom Spectrum**, **Corner VU + Goniometer**, **Melody + Stem HUD**, or **Sync Timeline Debug** overlays over any of the 29 visualizers (plus `tools/eval_reactivity.py` for automated multi-genre A/V sync & contrast scoring).
-- **10 Curated Color Palettes + 5 WLED/LedFx Strip Patterns:** Switch between **Center Spectrum**, **Beat Waterfall**, **Bass + Sparkle**, **Dual Stereo VU**, and **Chord Mood Wash** alongside 10 color palettes applied simultaneously to OpenGL shaders and WS2812B LEDs.
+- **Favorites (`★`), Beat-Synced Crossfading & Foreground Overlays:** Star favorite presets (`OK ★` in Settings) and cycle **All** or **★ Favorites** on strong beats/breaks with 1.4s FBO crossfades, plus optional **Triggered Scope**, **Bottom Spectrum**, **Corner VU + Goniometer**, **Melody + Stem HUD**, or **Sync Timeline Debug** overlays over any of the 37 visualizers (plus `tools/eval_reactivity.py` for automated multi-genre A/V sync & contrast scoring).
+- **10 Curated Color Palettes + 6 WLED/LedFx Strip Patterns:** Switch between **Center Spectrum**, **Beat Waterfall**, **Bass + Sparkle**, **Dual Stereo VU**, **Chord Mood Wash**, and **Melody + Stems** alongside 10 color palettes applied simultaneously to OpenGL shaders and WS2812B LEDs.
 - **Turntable Bluetooth Wizard (`BT_SCAN` / `BT_PAIR` / `BT_FORGET`):** Scans nearby Bluetooth emitters from the Pi Zero W, pairs/connects with `OK`, and forgets old devices with `◀` — no SSH required after setup.
 - **In-App LED Strip Tuning (`LED_CFG`):** Adjust LED mode (`Reactive` / `Warm Ambient` / `Off`), brightness (`0–255`), and strip length (`10–300`) directly from the TV remote; saved automatically to `/etc/vinyl-bridge.conf`.
 - **A/V Sync Offset (`-200ms` to `+200ms`):** Compensate for soundbar/AVR HDMI latency or TV picture processing delay in `10ms` steps.
@@ -152,9 +134,10 @@ cd vinyl/android-tv
 ./gradlew assembleDebug
 ```
 
-> **Optional — Enable Preset #23 (`libprojectM` Native `.milk` Support):**
-> The APK builds cleanly out-of-the-box with Presets #1–#22. To compile and bundle `libprojectM-4.so` (`armeabi-v7a` + `arm64-v8a`) for Preset #23, run:
+> **Optional — Enable Native Winamp AVS (#36 `libavs`) & MilkDrop (#37 `libprojectM`) Support:**
+> The APK builds cleanly out-of-the-box with Presets #1–#35. To compile and bundle native `libavs.so` (20 classic `.avs` presets) and `libprojectM-4.so` (80 `.milk` presets + 64 textures) for `armeabi-v7a` + `arm64-v8a`, run:
 > ```bash
+> ./scripts/build-libavs-android.sh
 > ./scripts/build-projectm-android.sh
 > cd android-tv && ./gradlew assembleDebug
 > ```
@@ -172,16 +155,16 @@ Deploy to Chromecast / Android TV (enable **Developer options → Wireless debug
 3. Put your vinyl turntable into Bluetooth pairing mode. The **Turntable Setup Wizard** opens automatically when `paired_count == 0` (or press **OK → Bluetooth Emitter Wizard**).
 
 ### Remote Controls
-- **◀ / ▶:** Cycle visualizer presets (`1–23`)
+- **◀ / ▶:** Cycle visualizer presets (`1–37`)
 - **▲ / ▼:** Adjust visualizer sensitivity gain (`0.4x – 4.0x`)
-- **OK / Center / Menu:** Open 13-row Settings Drawer (Visualizers, MilkDrop sub-presets, Color Palettes, Render Quality `540p`/`720p HWC`/`900p`/`1080p`, A/V Sync Offset, LED Mode/Brightness/Count, Pi Wi-Fi, BT Wizard, Input Mode, Auto-Cycle, 23-Preset GPU Benchmark)
-- **Play / Pause:** Toggle 20-second preset auto-cycle
+- **OK / Center / Menu:** Open 16-row Settings Drawer (Visualizers, dynamic Sub-Presets for WMP Suite/AVS/MilkDrop, Color Palettes, Foreground Overlays, Render Quality `540p`/`720p HWC`/`900p`/`1080p`, A/V Sync Offset, DSP Tuning, LED Mode/Pattern/Brightness/Count, Pi Wi-Fi, BT Wizard, Input Mode, Auto-Cycle, 37-Preset GPU Benchmark)
+- **Play / Pause:** Toggle beat-synced / 20s preset auto-cycle
 - **Back:** Hide bridge banner / close menus / show HUD
 
 ---
 
 ## Testing Without Hardware (Built-in Demo Track & LAN UDP)
-- **Built-In Royalty-Free Demo Track:** On launch without a bridge attached (or when `Audio Input Mode` is `DEMO`), VinylViz automatically loops a bundled 32-second stereo synth-funk track (`assets/demo/vinyl_demo.ogg`, generated from scratch by [tools/generate_demo_track.py](tools/generate_demo_track.py)) so you can test all 23 visualizers, stereo goniometers, VU correlation meters, and onset detectors with zero hardware connected.
+- **Built-In Royalty-Free Demo Track:** On launch without a bridge attached (or when `Audio Input Mode` is `DEMO`), VinylViz automatically loops a bundled 32-second stereo synth-funk track (`assets/demo/vinyl_demo.ogg`, generated from scratch by [tools/generate_demo_track.py](tools/generate_demo_track.py)) so you can test all 37 visualizers (and 150+ engine sub-presets), stereo goniometers, VU correlation meters, and onset detectors with zero hardware connected.
 - **LAN UDP Streamer:** You can also stream live test audio and monitor `LED1` sync frames over LAN UDP from any computer:
   ```bash
   python3 tools/send_test_audio.py --host <TV_IP> --listen-leds

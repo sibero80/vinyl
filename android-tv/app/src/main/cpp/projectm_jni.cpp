@@ -118,6 +118,26 @@ Java_com_vinylviz_ProjectMBridge_nativeRenderFrame(JNIEnv* /*env*/, jobject /*th
 }
 
 JNIEXPORT void JNICALL
+Java_com_vinylviz_ProjectMBridge_nativeSetTexturePath(JNIEnv* env, jobject /*thiz*/, jlong ptr, jstring dirPath) {
+#if HAVE_PROJECTM
+    if (!ptr || !dirPath) return;
+    auto* holder = reinterpret_cast<PMHolder*>(ptr);
+    const char* cdir = env->GetStringUTFChars(dirPath, nullptr);
+    if (cdir) {
+        std::lock_guard<std::mutex> lock(holder->mu);
+        if (holder->handle) {
+            const char* paths[1] = { cdir };
+            projectm_set_texture_search_paths(holder->handle, paths, 1);
+            LOGI("MilkDrop texture search path set: %s", cdir);
+        }
+        env->ReleaseStringUTFChars(dirPath, cdir);
+    }
+#else
+    (void)env; (void)ptr; (void)dirPath;
+#endif
+}
+
+JNIEXPORT void JNICALL
 Java_com_vinylviz_ProjectMBridge_nativeLoadPreset(JNIEnv* env, jobject /*thiz*/, jlong ptr, jstring path, jboolean smooth) {
 #if HAVE_PROJECTM
     if (!ptr || !path) return;

@@ -600,7 +600,7 @@ def run_capture(device: Optional[str], tv_ip: Optional[str], genre: str, preset:
             if "DEMO TRACK" in dp:
                 break
             time.sleep(1.0)
-        time.sleep(2.5)
+        time.sleep(1.4)
     else:
         if not tv_ip:
             raise RuntimeError(f"--tv-ip is required for UDP genre '{genre}'")
@@ -669,19 +669,21 @@ def main():
     ap.add_argument("--tv-ip", default=None, help="Chromecast / Android TV IP for UDP streaming")
     ap.add_argument("--genres", nargs="+", default=["funk_demo", "house_club", "rock_dense", "jazz_vinyl"], choices=list(GENERATORS.keys()))
     ap.add_argument("--preset", type=int, default=26, help="Visualizer preset index (0-based; 26=Melody Constellation, 27=4-Instrument Stage)")
+    ap.add_argument("--presets", nargs="+", type=int, default=None, help="Optional list of preset indices to sweep across all selected genres")
     ap.add_argument("--profile", default="Balanced Vinyl", help="DSP profile name")
     ap.add_argument("--duration", type=int, default=12, help="Trace duration in seconds (2..30)")
     ap.add_argument("--overlay", type=int, default=0, help="Overlay mode during capture (0..5)")
     ap.add_argument("--out-dir", default="/tmp/vinylviz_traces", help="Directory to store CSVs and plots")
     args = ap.parse_args()
 
+    preset_list = args.presets if args.presets else [args.preset]
     results = []
     try:
-        for g in args.genres:
-            p = args.preset
-            print(f"[Running] genre={g} preset={p} profile={args.profile} dur={args.duration}s...")
-            res = run_capture(args.device, args.tv_ip, g, p, args.profile, args.duration, args.overlay, args.out_dir)
-            results.append(res)
+        for p in preset_list:
+            for g in args.genres:
+                print(f"[Running] genre={g} preset={p} profile={args.profile} dur={args.duration}s...")
+                res = run_capture(args.device, args.tv_ip, g, p, args.profile, args.duration, args.overlay, args.out_dir)
+                results.append(res)
     finally:
         # Restore normal AUTO input mode
         try:

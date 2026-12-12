@@ -1,6 +1,7 @@
 package com.vinylviz
 
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.sin
 
@@ -16,6 +17,7 @@ class LedColorMapper(initialLedCount: Int = 60) {
             "Bass + Sparkle",
             "Dual Stereo VU",
             "Chord Mood Wash",
+            "Melody + Stems",
         )
     }
 
@@ -30,6 +32,8 @@ class LedColorMapper(initialLedCount: Int = 60) {
     private var sparkleVal = FloatArray(ledCount)
     private var rngState = 0x5EED1234
     private val tmpRgb = IntArray(3)
+    private val kRgb = IntArray(3)
+    private val mRgb = IntArray(3)
 
     init {
         initHeader()
@@ -105,6 +109,14 @@ class LedColorMapper(initialLedCount: Int = 60) {
             25 -> 0.06f // Vinyl 33 1/3 RPM Platter
             26 -> 0.58f // Stem Melody Constellation
             27 -> 0.78f // Stem 4-Instrument Stage
+            28 -> 0.14f // WMP: Spikes & Amoeba (gold starburst)
+            29 -> 0.78f // WMP: Particle Sheet (magenta-cyan)
+            30 -> 0.52f // WMP: Energy Bliss (aurora cyan)
+            31 -> 0.70f // Winamp: Geiss Vector Plasma
+            32 -> 0.08f // Classic: GOOM Flow (amber/crimson swirl)
+            33 -> 0.34f // Winamp 2.x: Classic Analyzer (green->yellow->red)
+            34 -> 0.60f // WMP: Classic Suite
+            35 -> 0.42f // Winamp Native (AVS)
             else -> 0.85f // MilkDrop Native .milk (projectM)
         }
 
@@ -133,7 +145,7 @@ class LedColorMapper(initialLedCount: Int = 60) {
                 waterfallRgb[dst + 1] = waterfallRgb[src + 1] * 0.94f
                 waterfallRgb[dst + 2] = waterfallRgb[src + 2] * 0.94f
             }
-            val pulseE = (0.15f + metrics.kick * 0.85f + metrics.snare * 0.55f + metrics.bass * 0.45f).coerceIn(0f, 1f)
+            val pulseE = (0.05f + metrics.kick * 0.90f + metrics.snare * 0.60f + metrics.bass * 0.30f).coerceIn(0f, 1f)
             if (palette.useOverride) {
                 val t = ((metrics.chromaHue + 0.10f * sin(timeSec * 0.9f)) % 1f + 1f) % 1f
                 val prgb = ColorPalette.sampleRgb(palette, t)
@@ -151,11 +163,11 @@ class LedColorMapper(initialLedCount: Int = 60) {
                 waterfallRgb[c * 3 + 1] = tmpRgb[1].toFloat()
                 waterfallRgb[c * 3 + 2] = tmpRgb[2].toFloat()
             }
-        } else if (pat == 2) {
+        } else if (pat == 2 || pat == 5) {
             for (i in 0 until ledCount) {
                 sparkleVal[i] *= 0.80f
             }
-            if (metrics.hihat > 0.28f || metrics.snare > 0.38f) {
+            if (metrics.hihat > 0.28f || (pat == 2 && metrics.snare > 0.38f)) {
                 val nSparks = if (metrics.hihat > 0.55f) 4 else 2
                 for (s in 0 until nSparks) {
                     sparkleVal[nextRandInt() % ledCount] = 1.0f
@@ -228,6 +240,38 @@ class LedColorMapper(initialLedCount: Int = 60) {
                     } else {
                         fillHsvRgb(metrics.chromaHue + 0.08f * wave, (0.78f - shimmerDesat).coerceIn(0.4f, 0.95f), bright, tmpRgb)
                     }
+                }
+                5 -> {
+                    // Melody + Stems: dark rest floor -> warm Kick center bloom + cyan-white Snare edge bursts + Pitch/Pan Melody comet
+                    val edgeDist = max(0f, norm - 0.72f) / 0.28f
+                    val kickBloom = exp(-norm * (4.2f - 2.6f * metrics.kick)) * metrics.kick * 0.95f
+                    val snareEdge = edgeDist * edgeDist * metrics.snare * 0.95f
+                    val melIdx = (metrics.melodyPan * 0.45f + 0.5f) * max(1, ledCount - 1)
+                    val dMel = abs(i - melIdx) / max(2.2f, ledCount * (0.06f + 0.06f * metrics.melodyOnset))
+                    val melGlow = exp(-dMel * dMel) * (metrics.melodyStrength * 0.92f + metrics.melodyOnset * 0.65f)
+                    val hiGlint = sparkleVal.getOrNull(i) ?: 0f
+
+                    val rBase = 0.03f
+                    var rr = rBase
+                    var gg = rBase
+                    var bb = rBase * 1.4f
+
+                    if (palette.useOverride) {
+                        val kCol = ColorPalette.sampleRgb(palette, 0.10f)
+                        val mCol = ColorPalette.sampleRgb(palette, (0.45f + 0.55f * metrics.melodyPitch).coerceIn(0f, 1f))
+                        rr += kCol[0] * kickBloom + mCol[0] * melGlow + 0.80f * snareEdge + 0.25f * hiGlint
+                        gg += kCol[1] * kickBloom + mCol[1] * melGlow + 0.95f * snareEdge + 0.25f * hiGlint
+                        bb += kCol[2] * kickBloom + mCol[2] * melGlow + 1.00f * snareEdge + 0.30f * hiGlint
+                    } else {
+                        fillHsvRgb(baseHue, 0.90f, kickBloom.coerceIn(0f, 1f), kRgb)
+                        fillHsvRgb((0.58f + metrics.melodyPitch * 0.30f) % 1f, 0.85f, melGlow.coerceIn(0f, 1f), mRgb)
+                        rr += kRgb[0] / 255f + mRgb[0] / 255f + 0.80f * snareEdge + 0.25f * hiGlint
+                        gg += kRgb[1] / 255f + mRgb[1] / 255f + 0.95f * snareEdge + 0.25f * hiGlint
+                        bb += kRgb[2] / 255f + mRgb[2] / 255f + 1.00f * snareEdge + 0.30f * hiGlint
+                    }
+                    tmpRgb[0] = (rr * 255f).toInt().coerceIn(0, 255)
+                    tmpRgb[1] = (gg * 255f).toInt().coerceIn(0, 255)
+                    tmpRgb[2] = (bb * 255f).toInt().coerceIn(0, 255)
                 }
                 else -> {
                     val bandIdx = (norm * 48f).toInt().coerceIn(0, 63)

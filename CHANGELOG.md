@@ -2,6 +2,31 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [4.0.0] - 2026-12-12
+### Added
+- **Native Winamp AVS Engine (`libavs.so` / `AvsBridge.kt` / `avs_jni.cpp`, Preset #36):**
+  - Cross-compiled [`grandchild/vis_avs`](https://github.com/grandchild/vis_avs) (BSD 3-Clause) for Android `armeabi-v7a` and `arm64-v8a` via `scripts/build-libavs-android.sh` using portable WDL-EEL2 bytecode (W^X safe on Android 14) and SIMDe x86→NEON SIMD acceleration.
+  - Bundled **20 authentic classic `.avs` presets** (`assets/avs/`, validated offline with `host_avs_test`) rendered into a `640×360` `GL_RGBA8` FBO with hardware upscaling, FBO crossfades, PBO reactivity probing, and foreground overlays.
+- **Expanded Native MilkDrop Catalog (`libprojectM-4.so`, Preset #37):**
+  - Expanded from 20 to **80 curated `.milk` presets** (`assets/milkdrop/`) across all categories (`Fractal`, `Geometric`, `Hypnotic`, `Particles`, `Reaction`, `Sparkle`, `Supernova`, `Waveform`, `Drawing`, `Dancer`) and wired `projectm_set_texture_search_paths()` with **64 MilkDrop textures** (`1.7 MB` in `assets/milkdrop_textures/`).
+- **WMP Classic Suite & Dedicated Retro Archive Presets (`VisualizerRenderer.kt` `#29–#35`):**
+  - **#29 `WMP: Spikes & Amoeba`** & **#30 `WMP: Particle Sheet`**: Ported from MIT [`Manaiakalani/now-playing`](https://github.com/Manaiakalani/now-playing).
+  - **#31 `WMP: Energy Bliss`**: Clean-room Windows XP Media Center edition luminous aurora ribbons.
+  - **#32 `Winamp: Geiss Vector Plasma`**: Polar/crystal vector warp feedback adapted from BSD 3-Clause [`geissomatik/geiss`](https://github.com/geissomatik/geiss).
+  - **#33 `Classic: GOOM Flow`**: Clean-room GOOM 2k4-inspired swirling tentacle zoom flow.
+  - **#34 `Winamp 2.x: Classic Analyzer`**: Authentic 19-band green→yellow→red segmented LED bars + mini phosphor oscilloscope.
+  - **#35 `WMP: Classic Suite`**: Unified `FS_WMP_FEEDBACK` GPU engine adapted from MIT `now-playing` powering **18 authentic WMP 7–10 sub-presets** (*Plenoptic*, *Musical Colors*, *Battery*, *Alchemy*, *Ambience*), calibrated with Kick/Snare/Melody contrast (`37` top-level visualizers / `150+` playable presets total).
+- **Unified Engine Sub-Preset Drawer & CLI Intent Support (`MainActivity.kt`):**
+  - Settings Drawer Row 1 dynamically steps sub-presets for the active engine (**WMP Suite `[1..18]`**, **Winamp AVS `[1..20]`**, or **MilkDrop `[1..80]`**), persisted in `SharedPreferences`, shown in the HUD and `dumpsys`, and launchable via `--ei sub_preset N`.
+
+## [3.9.0] - 2026-12-12
+### Changed & Added
+- **Full-Fleet Stem & Melody Choreography (`VisualizerRenderer.kt`):**
+  - Promoted `uMood` and `uMelody` into `COMMON_HEADER` with shared FP16-safe `melodyOrb(p, tint)` helper and calmer off-beat `VS_WARP` / `audioTimeSec` curves so beats punch cleanly across every shader.
+  - Upgraded all 26 earlier GLSL presets (`#0–#25`) — including Feedback Warp art, Bars & Waves, Matrix Rain, Vinyl Groove Radial, GLava Radial Spectrum, WhiteCap 3D Ridge, G-Force FlowField, Cymatics Chladni Plate (`melodyPitch` mode shifting), Vinyl 33⅓ RPM Platter, Locomotion Tunnels, Onset Rhythm World, oscilloscopes, and Pulse 3-pane Studio Analyzer (`K/S/H/M` 4-stem meters) — plus the **GLES 3.2 Compute Galaxy (`CS_PARTICLES` / `VS_PARTICLE`)** with Kick supernova impulses, Snare swirl whips, and Main Melody gravity attractors.
+- **6th WS2812B LED Pattern (`LedColorMapper.kt`):** Added **Melody + Stems** combining a dark calm ambient floor, warm Kick center blooms, cyan-white Snare edge bursts, Main Melody pitch/pan LED comet, and Hi-Hat sparkles, plus tightened rest floor in **Beat Waterfall**.
+- **Multi-Preset Benchmark Sweep (`tools/eval_reactivity.py`):** Added `--presets` list support for unified cross-fleet Chromecast scorecard sweeps.
+
 ## [3.8.0] - 2026-12-12
 ### Changed & Fixed
 - **Playback-Head-Synced Audio Pipeline (`AudioEngine.kt`):** Decoupled DSP analysis from blocking `AudioTrack.write` (`85 ms` buffer bursts) using a `32768`-frame PCM mirror ring tapped by a steady 512-frame (`10.67 ms`) feed loop locked to interpolated `AudioTrack.playbackHeadPosition` with `+50 ms` pipeline lookahead (+ `avSyncMs` calibration), eliminating early/late A/V skew and skipped FFT blocks.

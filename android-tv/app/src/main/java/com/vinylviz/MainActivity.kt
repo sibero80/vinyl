@@ -52,6 +52,7 @@ class MainActivity : Activity() {
     private lateinit var ledMapper: LedColorMapper
     private lateinit var renderer: VisualizerRenderer
     private lateinit var projectM: ProjectMBridge
+    private lateinit var avs: AvsBridge
 
     private lateinit var hudView: TextView
     private lateinit var bridgeHintBox: TextView
@@ -122,14 +123,21 @@ class MainActivity : Activity() {
         engine = AudioEngine(applicationContext, analyzer)
         engine.avSyncMs = prefs.getInt("av_sync_ms", 0).coerceIn(-200, 200)
         projectM = ProjectMBridge(applicationContext)
+        avs = AvsBridge(applicationContext)
         ledMapper = LedColorMapper(60)
-        renderer = VisualizerRenderer(engine, ledMapper, projectM, applicationContext.cacheDir)
+        renderer = VisualizerRenderer(engine, ledMapper, projectM, avs, applicationContext.cacheDir)
         engine.onPcmBlock = { pcm, frames ->
-            if (renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size) == VisualizerRenderer.PRESET_NAMES.size - 1) {
+            val cur = renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)
+            if (cur == VisualizerRenderer.PROJECTM_PRESET_INDEX) {
                 projectM.feedPcm(pcm, frames)
+            } else if (cur == VisualizerRenderer.AVS_PRESET_INDEX) {
+                avs.feedPcm(pcm, frames)
             }
         }
         renderer.presetIndex = prefs.getInt("preset_idx", 0)
+        renderer.setWmpSubPreset(prefs.getInt("wmp_sub_preset", 0))
+        avs.setPresetIndex(prefs.getInt("avs_sub_preset", 0))
+        projectM.setPresetIndex(prefs.getInt("pm_sub_preset", 0))
         renderer.paletteIndex = prefs.getInt("palette_idx", 0)
         renderer.overlayMode = prefs.getInt("overlay_mode", 0).coerceIn(0, VisualizerRenderer.OVERLAY_NAMES.lastIndex)
         val legacyCycle = prefs.getBoolean("auto_cycle", false)
@@ -175,6 +183,23 @@ class MainActivity : Activity() {
         if (presetExtra in VisualizerRenderer.PRESET_NAMES.indices) {
             renderer.presetIndex = presetExtra
             prefs.edit().putInt("preset_idx", presetExtra).apply()
+        }
+        val subExtra = intent.getIntExtra("sub_preset", -1)
+        if (subExtra >= 0) {
+            when (renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)) {
+                VisualizerRenderer.WMP_SUITE_PRESET_INDEX -> {
+                    renderer.setWmpSubPreset(subExtra)
+                    prefs.edit().putInt("wmp_sub_preset", renderer.wmpSubPreset).apply()
+                }
+                VisualizerRenderer.AVS_PRESET_INDEX -> {
+                    avs.setPresetIndex(subExtra)
+                    prefs.edit().putInt("avs_sub_preset", avs.presetIndex).apply()
+                }
+                VisualizerRenderer.PROJECTM_PRESET_INDEX -> {
+                    projectM.setPresetIndex(subExtra)
+                    prefs.edit().putInt("pm_sub_preset", projectM.presetIndex).apply()
+                }
+            }
         }
         val overlayExtra = intent.getIntExtra("overlay", -1)
         if (overlayExtra in VisualizerRenderer.OVERLAY_NAMES.indices) {
@@ -790,6 +815,20 @@ class MainActivity : Activity() {
         val ledPatName = LedColorMapper.PATTERN_NAMES[ledMapper.patternIndex.coerceIn(0, LedColorMapper.PATTERN_NAMES.lastIndex)]
         val curPresetNorm = renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)
         val favStar = if (curPresetNorm in favoriteSet) " ★" else ""
+        val subRowLabel = when (curPresetNorm) {
+            VisualizerRenderer.WMP_SUITE_PRESET_INDEX -> {
+                "WMP Suite Sub-Preset:  [${renderer.wmpSubPreset + 1}/${VisualizerRenderer.WMP_SUITE_PRESETS.size}] ${renderer.currentWmpSubPresetName()}"
+            }
+            VisualizerRenderer.AVS_PRESET_INDEX -> {
+                val avsLabel = if (AvsBridge.nativeLoaded && avs.presetCount > 0) {
+                    "[${avs.presetIndex + 1}/${avs.presetCount}] ${avs.currentPresetDisplayName()}"
+                } else {
+                    "Unavailable (run scripts/build-libavs-android.sh)"
+                }
+                "Winamp AVS .avs Preset:  $avsLabel"
+            }
+            else -> "MilkDrop .milk Sub-Preset:  $pmLabel"
+        }
         val cycleName = when (renderer.autoCycleMode) {
             1 -> "Beat-Synced (All)"
             2 -> "Fixed 20s (All)"
@@ -798,7 +837,7 @@ class MainActivity : Activity() {
         }
         val labels = listOf(
             "Visualizer [${curPresetNorm + 1}/${VisualizerRenderer.PRESET_NAMES.size}]$favStar:  $pName  [OK ★]",
-            "MilkDrop .milk Sub-Preset:  $pmLabel",
+            subRowLabel,
             "Color Palette [${renderer.paletteIndex + 1}/${ColorPalette.PALETTES.size}]:  $palName",
             "Foreground Overlay:  $ovName",
             "Render Quality:  $qStr",
@@ -837,9 +876,24 @@ class MainActivity : Activity() {
                 }
             }
             1 -> {
-                projectM.stepPreset(step)
-                renderer.presetIndex = VisualizerRenderer.PRESET_NAMES.size - 1
-                prefs.edit().putInt("preset_idx", renderer.presetIndex).apply()
+                when (renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)) {
+                    VisualizerRenderer.WMP_SUITE_PRESET_INDEX -> {
+                        val nextWmp = renderer.stepWmpSubPreset(step)
+                        prefs.edit().putInt("wmp_sub_preset", nextWmp).apply()
+                    }
+                    VisualizerRenderer.AVS_PRESET_INDEX -> {
+                        avs.stepPreset(step)
+                        prefs.edit().putInt("avs_sub_preset", avs.presetIndex).apply()
+                    }
+                    else -> {
+                        projectM.stepPreset(step)
+                        renderer.presetIndex = VisualizerRenderer.PROJECTM_PRESET_INDEX
+                        prefs.edit()
+                            .putInt("preset_idx", renderer.presetIndex)
+                            .putInt("pm_sub_preset", projectM.presetIndex)
+                            .apply()
+                    }
+                }
             }
             2 -> {
                 val n = ColorPalette.PALETTES.size
@@ -1021,6 +1075,7 @@ class MainActivity : Activity() {
         handler.removeCallbacksAndMessages(null)
         engine.stop()
         projectM.destroy()
+        avs.destroy()
         super.onDestroy()
     }
 
@@ -1028,7 +1083,7 @@ class MainActivity : Activity() {
         super.dump(prefix, fd, writer, args)
         val a = engine.analyzer
         val m = a.latestSnapshot().metrics
-        writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} ov=${renderer.overlayMode} cycle=${renderer.autoCycleMode} ledPat=${ledMapper.patternIndex} favs=${favoriteSet.size} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive} bufMs=${String.format("%.0f", engine.audioBufferLatencyMs)} tracing=${renderer.isTracing}")
+        writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} wmpSub=${renderer.wmpSubPreset} avsSub=${avs.presetIndex} pmSub=${projectM.presetIndex} avsLoaded=${AvsBridge.nativeLoaded} pmLoaded=${ProjectMBridge.nativeLoaded} ov=${renderer.overlayMode} cycle=${renderer.autoCycleMode} ledPat=${ledMapper.patternIndex} favs=${favoriteSet.size} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive} bufMs=${String.format("%.0f", engine.audioBufferLatencyMs)} tracing=${renderer.isTracing}")
         writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} timbre=${renderer.timbreColorEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) rumble=${a.rumbleFilterEnabled} bpm=${String.format("%.1f", m.bpm)} key=${AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]} hype=${String.format("%.2f", m.hype)} kick=${String.format("%.2f", m.kick)} snare=${String.format("%.2f", m.snare)} hat=${String.format("%.2f", m.hihat)} melP=${String.format("%.2f", m.melodyPitch)} melS=${String.format("%.2f", m.melodyStrength)} melO=${String.format("%.2f", m.melodyOnset)} melPan=${String.format("%.2f", m.melodyPan)}")
         writer.println("${prefix}VinylVizPi: $piSummary")
         if (renderer.isBenchmarking) {
@@ -1047,7 +1102,16 @@ class MainActivity : Activity() {
 
     private fun updateHudText() {
         val normIdx = renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)
-        val pName = VisualizerRenderer.PRESET_NAMES[normIdx] + if (normIdx in favoriteSet) " ★" else ""
+        val subTag = when (normIdx) {
+            VisualizerRenderer.WMP_SUITE_PRESET_INDEX ->
+                " [${renderer.wmpSubPreset + 1}/${VisualizerRenderer.WMP_SUITE_PRESETS.size}: ${renderer.currentWmpSubPresetName()}]"
+            VisualizerRenderer.AVS_PRESET_INDEX ->
+                if (AvsBridge.nativeLoaded && avs.presetCount > 0) " [${avs.presetIndex + 1}/${avs.presetCount}: ${avs.currentPresetDisplayName()}]" else ""
+            VisualizerRenderer.PROJECTM_PRESET_INDEX ->
+                if (ProjectMBridge.nativeLoaded && projectM.presetCount > 0) " [${projectM.presetIndex + 1}/${projectM.presetCount}: ${projectM.currentPresetDisplayName()}]" else ""
+            else -> ""
+        }
+        val pName = VisualizerRenderer.PRESET_NAMES[normIdx] + subTag + if (normIdx in favoriteSet) " ★" else ""
         val palName = ColorPalette.PALETTES[renderer.paletteIndex.mod(ColorPalette.PALETTES.size)].name
         val gainStr = String.format("%.1fx", engine.analyzer.gain) + if (engine.analyzer.autoGainEnabled) " (AGC)" else ""
         val m = engine.analyzer.latestSnapshot().metrics
