@@ -118,7 +118,6 @@ class MainActivity : Activity() {
         }
 
         val analyzer = AudioAnalyzer()
-        loadDspPrefs(analyzer)
         engine = AudioEngine(applicationContext, analyzer)
         engine.avSyncMs = prefs.getInt("av_sync_ms", 0).coerceIn(-200, 200)
         projectM = ProjectMBridge(applicationContext)
@@ -131,8 +130,11 @@ class MainActivity : Activity() {
         }
         renderer.presetIndex = prefs.getInt("preset_idx", 0)
         renderer.paletteIndex = prefs.getInt("palette_idx", 0)
-        renderer.autoCycle = prefs.getBoolean("auto_cycle", false)
+        renderer.overlayMode = prefs.getInt("overlay_mode", 0).coerceIn(0, VisualizerRenderer.OVERLAY_NAMES.lastIndex)
+        val legacyCycle = prefs.getBoolean("auto_cycle", false)
+        renderer.autoCycleMode = prefs.getInt("auto_cycle_mode", if (legacyCycle) 2 else 0).coerceIn(0, 2)
         renderer.setRenderQuality(prefs.getInt("render_quality", 1))
+        loadDspPrefs()
 
         engine.onControlResponse = { json ->
             handler.post { handlePiJson(json) }
@@ -256,7 +258,7 @@ class MainActivity : Activity() {
             ).apply { setMargins(36, 16, 36, 26) }
         )
 
-        // Left-side D-Pad Settings Drawer (14 compact rows)
+        // Left-side D-Pad Settings Drawer (15 compact rows)
         drawerBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(22, 16, 22, 16)
@@ -272,7 +274,7 @@ class MainActivity : Activity() {
         }
         drawerBox.addView(dTitle)
         drawerRows = ArrayList()
-        for (i in 0 until 14) {
+        for (i in 0 until 15) {
             val row = TextView(this).apply {
                 textSize = 13.5f
                 setPadding(16, 4, 16, 4)
@@ -286,10 +288,10 @@ class MainActivity : Activity() {
                 .apply { setMargins(36, 16, 20, 16) }
         )
 
-        // Left-side Live Audio Reactivity & DSP Tuning Sub-Menu (10 rows + live telemetry)
+        // Left-side Live Audio Reactivity & DSP Tuning Sub-Menu (13 rows + live telemetry)
         dspBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(22, 18, 22, 18)
+            setPadding(22, 16, 22, 16)
             background = cardBg(0xD8)
             visibility = View.GONE
         }
@@ -302,10 +304,10 @@ class MainActivity : Activity() {
         }
         dspBox.addView(dspTitle)
         dspRows = ArrayList()
-        for (i in 0 until 10) {
+        for (i in 0 until 13) {
             val row = TextView(this).apply {
-                textSize = 14f
-                setPadding(16, 6, 16, 6)
+                textSize = 13.5f
+                setPadding(16, 4, 16, 4)
             }
             dspRows.add(row)
             dspBox.addView(row)
@@ -465,7 +467,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun loadDspPrefs(a: AudioAnalyzer) {
+    private fun loadDspPrefs() {
+        val a = engine.analyzer
         dspProfileName = prefs.getString("dsp_profile", "Balanced Vinyl") ?: "Balanced Vinyl"
         a.autoGainEnabled = prefs.getBoolean("dsp_agc", true)
         a.gain = prefs.getFloat("dsp_gain", 1.4f).coerceIn(0.4f, 4.0f)
@@ -475,6 +478,11 @@ class MainActivity : Activity() {
         a.spatialSmooth = prefs.getFloat("dsp_smooth", 0.35f).coerceIn(0.0f, 1.0f)
         a.onsetSensitivity = prefs.getFloat("dsp_onset", 1.0f).coerceIn(0.4f, 2.0f)
         a.audioTimeScale = prefs.getFloat("dsp_motion", 1.0f).coerceIn(0.0f, 2.0f)
+        a.scopeTriggerEnabled = prefs.getBoolean("dsp_trigger", true)
+        a.ambientIdleEnabled = prefs.getBoolean("dsp_idle", true)
+        val timbre = prefs.getBoolean("dsp_timbre", true)
+        renderer.timbreColorEnabled = timbre
+        ledMapper.timbreColorEnabled = timbre
     }
 
     private fun saveDspPrefs() {
@@ -489,6 +497,9 @@ class MainActivity : Activity() {
             .putFloat("dsp_smooth", a.spatialSmooth)
             .putFloat("dsp_onset", a.onsetSensitivity)
             .putFloat("dsp_motion", a.audioTimeScale)
+            .putBoolean("dsp_trigger", a.scopeTriggerEnabled)
+            .putBoolean("dsp_timbre", renderer.timbreColorEnabled)
+            .putBoolean("dsp_idle", a.ambientIdleEnabled)
             .apply()
     }
 
@@ -556,6 +567,9 @@ class MainActivity : Activity() {
             "Spectrum Smoothing:  ${(a.spatialSmooth * 100f).roundToInt()}%",
             "Beat/Onset Sensitivity:  ${String.format("%.1fx", a.onsetSensitivity)}",
             "Audio-Driven Motion:  $motionStr",
+            "Scope Zero-Cross Lock:  ${if (a.scopeTriggerEnabled) "ON" else "OFF"}",
+            "Timbre Color Shift:  ${if (renderer.timbreColorEnabled) "ON" else "OFF"}",
+            "Vinyl Side-End Idle:  ${if (a.ambientIdleEnabled) "ON" else "OFF"}",
             "Reset to Balanced Vinyl  [OK]",
         )
         for (i in dspRows.indices) {
@@ -570,9 +584,11 @@ class MainActivity : Activity() {
         val kDot = if (m.kick > 0.25f) "●" else "○"
         val sDot = if (m.snare > 0.25f) "●" else "○"
         val hDot = if (m.hihat > 0.25f) "●" else "○"
+        val bpmStr = if (m.bpm > 1f) "${m.bpm.roundToInt()} BPM" else "--- BPM"
+        val idleTag = if (m.idleLevel > 0.25f) " | IDLE" else ""
         dspMeterView.text = String.format(
-            "AGC %.2fx | B %.2f M %.2f H %.2f | K %s S %s H %s",
-            a.agcMultiplier, m.bass, m.mid, m.high, kDot, sDot, hDot
+            "AGC %.2fx | %s | B %.2f M %.2f H %.2f | K %s S %s H %s%s",
+            a.agcMultiplier, bpmStr, m.bass, m.mid, m.high, kDot, sDot, hDot, idleTag
         )
     }
 
@@ -626,7 +642,25 @@ class MainActivity : Activity() {
                 dspProfileName = "Custom"
                 saveDspPrefs()
             }
-            9 -> if (dir == 0) {
+            9 -> {
+                a.scopeTriggerEnabled = !a.scopeTriggerEnabled
+                saveDspPrefs()
+            }
+            10 -> {
+                val next = !renderer.timbreColorEnabled
+                renderer.timbreColorEnabled = next
+                ledMapper.timbreColorEnabled = next
+                saveDspPrefs()
+            }
+            11 -> {
+                a.ambientIdleEnabled = !a.ambientIdleEnabled
+                saveDspPrefs()
+            }
+            12 -> if (dir == 0) {
+                a.scopeTriggerEnabled = true
+                renderer.timbreColorEnabled = true
+                ledMapper.timbreColorEnabled = true
+                a.ambientIdleEnabled = true
                 applyDspProfile(defProf)
             }
         }
@@ -687,10 +721,17 @@ class MainActivity : Activity() {
             else -> "Reactive"
         }
         val ledSuffix = if (engine.isUsbConnected) "" else " (USB needed)"
+        val ovName = VisualizerRenderer.OVERLAY_NAMES[renderer.overlayMode.coerceIn(0, VisualizerRenderer.OVERLAY_NAMES.lastIndex)]
+        val cycleName = when (renderer.autoCycleMode) {
+            1 -> "Beat-Synced"
+            2 -> "Fixed 20s"
+            else -> "OFF"
+        }
         val labels = listOf(
             "Visualizer [${renderer.presetIndex + 1}/${VisualizerRenderer.PRESET_NAMES.size}]:  $pName",
             "MilkDrop .milk Sub-Preset:  $pmLabel",
             "Color Palette [${renderer.paletteIndex + 1}/${ColorPalette.PALETTES.size}]:  $palName",
+            "Foreground Overlay:  $ovName",
             "Render Quality:  $qStr",
             "A/V Sync Offset:  $syncStr",
             "Audio Reactivity & DSP:  $dspProfileName  [OK]",
@@ -700,7 +741,7 @@ class MainActivity : Activity() {
             "Raspberry Pi Wi-Fi:  $wifiDetail",
             "Bluetooth Emitter Wizard:  $btInfo",
             "Audio Input Mode:  ${engine.mode}  (${engine.activeSourceLabel})",
-            "Auto-Cycle Presets (20s):  ${if (renderer.autoCycle) "ON" else "OFF"}",
+            "Auto-Cycle Presets:  $cycleName",
             "GPU FPS Benchmark (${VisualizerRenderer.PRESET_NAMES.size} Presets):  Live $fpsStr fps  •  [OK to Run]",
         )
         for (i in drawerRows.indices) {
@@ -732,56 +773,61 @@ class MainActivity : Activity() {
                 prefs.edit().putInt("palette_idx", renderer.paletteIndex).apply()
             }
             3 -> {
+                val n = VisualizerRenderer.OVERLAY_NAMES.size
+                renderer.overlayMode = (renderer.overlayMode + step + n) % n
+                prefs.edit().putInt("overlay_mode", renderer.overlayMode).apply()
+            }
+            4 -> {
                 val nextQ = (renderer.renderQuality + step + 4) % 4
                 applyRenderQuality(nextQ)
                 prefs.edit().putInt("render_quality", nextQ).apply()
             }
-            4 -> {
+            5 -> {
                 val nextSync = if (dir == 0) 0 else (engine.avSyncMs + dir * 10).coerceIn(-200, 200)
                 engine.avSyncMs = nextSync
                 prefs.edit().putInt("av_sync_ms", nextSync).apply()
             }
-            5 -> if (dir == 0 || dir == 1) {
+            6 -> if (dir == 0 || dir == 1) {
                 closeDrawer()
                 openDspMenu()
                 return
             }
-            6 -> {
+            7 -> {
                 piLedMode = (piLedMode + step + 3) % 3
                 sendLedConfigToPi()
             }
-            7 -> {
+            8 -> {
                 val delta = if (dir == 0) 15 else dir * 15
                 piLedBrightness = (piLedBrightness + delta).coerceIn(0, 255)
                 sendLedConfigToPi()
             }
-            8 -> {
+            9 -> {
                 val delta = if (dir == 0) 10 else dir * 10
                 val nextCount = (piLedCount + delta).coerceIn(10, 300)
                 piLedCount = nextCount
                 ledMapper.setLedCount(nextCount)
                 sendLedConfigToPi()
             }
-            9 -> {
+            10 -> {
                 val order = listOf("auto", "on", "off")
                 val cur = order.indexOf(piWifiMode).coerceAtLeast(0)
                 val next = order[(cur + step + order.size) % order.size]
                 piWifiMode = next
                 engine.sendControlCommand("WIFI:${next.uppercase()}")
             }
-            10 -> if (dir == 0) {
+            11 -> if (dir == 0) {
                 closeDrawer()
                 openWizard()
                 return
             }
-            11 -> {
+            12 -> {
                 engine.cycleMode()
             }
-            12 -> {
-                renderer.autoCycle = !renderer.autoCycle
-                prefs.edit().putBoolean("auto_cycle", renderer.autoCycle).apply()
+            13 -> {
+                renderer.autoCycleMode = (renderer.autoCycleMode + step + 3) % 3
+                prefs.edit().putInt("auto_cycle_mode", renderer.autoCycleMode).apply()
             }
-            13 -> if (dir == 0) {
+            14 -> if (dir == 0) {
                 closeDrawer()
                 triggerBenchmark()
                 return
@@ -902,8 +948,9 @@ class MainActivity : Activity() {
     override fun dump(prefix: String, fd: FileDescriptor?, writer: PrintWriter, args: Array<out String>?) {
         super.dump(prefix, fd, writer, args)
         val a = engine.analyzer
-        writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive}")
-        writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)}")
+        val m = a.latestSnapshot().metrics
+        writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} ov=${renderer.overlayMode} cycle=${renderer.autoCycleMode} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive}")
+        writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} timbre=${renderer.timbreColorEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) bpm=${String.format("%.1f", m.bpm)}")
         writer.println("${prefix}VinylVizPi: $piSummary")
         if (renderer.isBenchmarking) {
             writer.println("${prefix}VinylVizBench: RUNNING")
@@ -923,9 +970,11 @@ class MainActivity : Activity() {
         val pName = VisualizerRenderer.PRESET_NAMES[renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)]
         val palName = ColorPalette.PALETTES[renderer.paletteIndex.mod(ColorPalette.PALETTES.size)].name
         val gainStr = String.format("%.1fx", engine.analyzer.gain) + if (engine.analyzer.autoGainEnabled) " (AGC)" else ""
+        val bpm = engine.analyzer.latestSnapshot().metrics.bpm
+        val bpmStr = if (bpm > 1f) "  •  ${bpm.roundToInt()} BPM" else ""
         val fpsStr = String.format("%.0f", renderer.currentFps)
         hudView.text =
-            "VinylViz  •  $pName  ($fpsStr fps)\n" +
+            "VinylViz  •  $pName  ($fpsStr fps$bpmStr)\n" +
             "${engine.activeSourceLabel}  |  Palette: $palName  |  ${engine.ledSyncLabel}  |  Gain: $gainStr\n" +
             "◀/▶ Preset   ▲/▼ Gain   OK Settings Menu   ▶❚❚ Auto-Cycle"
     }
@@ -1073,8 +1122,8 @@ class MainActivity : Activity() {
                 return true
             }
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                renderer.autoCycle = !renderer.autoCycle
-                prefs.edit().putBoolean("auto_cycle", renderer.autoCycle).apply()
+                renderer.autoCycleMode = if (renderer.autoCycleMode == 0) 1 else 0
+                prefs.edit().putInt("auto_cycle_mode", renderer.autoCycleMode).apply()
                 showHud()
                 return true
             }

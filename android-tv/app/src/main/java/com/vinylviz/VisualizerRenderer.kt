@@ -40,6 +40,7 @@ class VisualizerRenderer(
         private const val MESH_INDEX_COUNT = MESH_COLS * MESH_ROWS * 6
         private const val PM_FBO_W = 1024
         private const val PM_FBO_H = 576
+        val OVERLAY_NAMES = listOf("Off", "Triggered Scope", "Bottom Spectrum", "Corner VU+Scope")
         val PRESET_NAMES = listOf(
             "MilkDrop: Plasma Warp",
             "WMP: Alchemy Nebula",
@@ -91,7 +92,14 @@ class VisualizerRenderer(
 
     @Volatile var presetIndex = 0
     @Volatile var paletteIndex = 0
-    @Volatile var autoCycle = false
+    @Volatile var autoCycleMode = 0 // 0=OFF, 1=Beat-Synced (18-26s), 2=Fixed 20s
+    var autoCycle: Boolean
+        get() = autoCycleMode != 0
+        set(value) {
+            autoCycleMode = if (value) 1 else 0
+        }
+    @Volatile var overlayMode = 0 // 0=Off, 1=Triggered Scope, 2=Bottom Spectrum, 3=Corner VU+Scope
+    @Volatile var timbreColorEnabled = true
     @Volatile var renderQuality = 1 // 0=540p, 1=720p HWC, 2=900p Crisp, 3=1080p Native
         private set
     @Volatile var activeFboWidth = 1280
@@ -166,11 +174,16 @@ class VisualizerRenderer(
     private var benchOnProgress: ((String) -> Unit)? = null
     private var benchOnDone: ((String) -> Unit)? = null
 
+    private var lastDrawnPreset = -1
+    private var transAlpha = 0f
+
     private var quadVbo = 0
     private var meshVbo = 0
     private var meshIbo = 0
     private lateinit var lineBuf: FloatBuffer
     private val lineArr = FloatArray(LINE_VERTS * 2)
+    private lateinit var overlayBuf: FloatBuffer
+    private val overlayArr = FloatArray(256 * 2)
     private lateinit var crtLineBuf: FloatBuffer
     private val crtLineArr = FloatArray(CRT_VERTS * 3)
     private var audioTex = 0
@@ -183,8 +196,8 @@ class VisualizerRenderer(
     private var lastLutPreset = -1
     private var lastLutPalIdx = -1
 
-    private val fboIds = IntArray(2)
-    private val fboTex = IntArray(2)
+    private val fboIds = IntArray(3)
+    private val fboTex = IntArray(3)
     private var fboAllocated = false
     private var pmFbo = 0
     private var pmTex = 0
@@ -197,6 +210,14 @@ class VisualizerRenderer(
     private var blitProg = 0
     private var blitAPos = 0
     private var blitUTex = 0
+
+    private var composeProg = 0
+    private var compBlitAPos = 0
+    private var compBlitUTex = 0
+    private var compBlitUOldTex = 0
+    private var compBlitUMix = 0
+    private var compBlitUDim = 0
+    private var compBlitUTint = 0
 
     private var lineProg = 0
     private var lineAPos = 0
@@ -315,6 +336,7 @@ class VisualizerRenderer(
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
 
         lineBuf = ByteBuffer.allocateDirect(LINE_VERTS * 2 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        overlayBuf = ByteBuffer.allocateDirect(256 * 2 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         crtLineBuf = ByteBuffer.allocateDirect(CRT_VERTS * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
         val glVer = GLES30.glGetString(GLES30.GL_VERSION) ?: ""
@@ -377,6 +399,14 @@ class VisualizerRenderer(
         blitProg = linkProgram(VS_QUAD, FS_BLIT)
         blitAPos = GLES30.glGetAttribLocation(blitProg, "aPos")
         blitUTex = GLES30.glGetUniformLocation(blitProg, "uTex")
+
+        composeProg = linkProgram(VS_QUAD, FS_COMPOSE)
+        compBlitAPos = GLES30.glGetAttribLocation(composeProg, "aPos")
+        compBlitUTex = GLES30.glGetUniformLocation(composeProg, "uTex")
+        compBlitUOldTex = GLES30.glGetUniformLocation(composeProg, "uOldTex")
+        compBlitUMix = GLES30.glGetUniformLocation(composeProg, "uMix")
+        compBlitUDim = GLES30.glGetUniformLocation(composeProg, "uDim")
+        compBlitUTint = GLES30.glGetUniformLocation(composeProg, "uTint")
 
         lineProg = linkProgram(VS_LINE, FS_LINE)
         lineAPos = GLES30.glGetAttribLocation(lineProg, "aPos")
@@ -478,16 +508,16 @@ class VisualizerRenderer(
             else -> Pair(1280, 720)
         }
         if (fboAllocated) {
-            GLES30.glDeleteFramebuffers(2, fboIds, 0)
-            GLES30.glDeleteTextures(2, fboTex, 0)
+            GLES30.glDeleteFramebuffers(3, fboIds, 0)
+            GLES30.glDeleteTextures(3, fboTex, 0)
         }
-        GLES30.glGenFramebuffers(2, fboIds, 0)
-        GLES30.glGenTextures(2, fboTex, 0)
+        GLES30.glGenFramebuffers(3, fboIds, 0)
+        GLES30.glGenTextures(3, fboTex, 0)
 
         var useRgb565 = true
         for (attempt in 0..1) {
             var ok = true
-            for (i in 0..1) {
+            for (i in 0..2) {
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTex[i])
                 GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
                 GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
@@ -643,29 +673,39 @@ class VisualizerRenderer(
             tickBenchmark(frameNs)
         }
 
-        val nowMs = System.currentTimeMillis()
-        if (!isBenchmarking && autoCycle && nowMs - lastCycleMs > 20000L) {
-            if (presetIndex.mod(PRESET_NAMES.size) == PRESET_NAMES.lastIndex && projectM != null && projectM.presetCount > 1) {
-                projectM.stepPreset(1)
-            } else {
-                presetIndex = (presetIndex + 1) % PRESET_NAMES.size
-            }
-            lastCycleMs = nowMs
-        }
-
         val t0Ns = System.nanoTime()
         val snap = engine.analyzer.latestSnapshot()
         val metrics = snap.metrics
         val texBytes = snap.textureBytes
 
+        val nowMs = System.currentTimeMillis()
+        if (!isBenchmarking && autoCycleMode != 0) {
+            val elapsedMs = nowMs - lastCycleMs
+            val shouldAdvance = when (autoCycleMode) {
+                1 -> (elapsedMs >= 18_000L && (metrics.kick > 0.55f || metrics.beat > 0.68f)) ||
+                    (elapsedMs >= 20_000L && metrics.rms < 0.05f) ||
+                    elapsedMs >= 26_000L
+                else -> elapsedMs > 20_000L
+            }
+            if (shouldAdvance) {
+                if (presetIndex.mod(PRESET_NAMES.size) == PRESET_NAMES.lastIndex && projectM != null && projectM.presetCount > 1) {
+                    projectM.stepPreset(1)
+                } else {
+                    presetIndex = (presetIndex + 1) % PRESET_NAMES.size
+                }
+                lastCycleMs = nowMs
+            }
+        }
+
         val timeScale = engine.analyzer.audioTimeScale.coerceIn(0f, 2f)
-        val speedMult = if (timeScale <= 0.001f) {
+        var speedMult = if (timeScale <= 0.001f) {
             1.0
         } else {
             val energy = metrics.bass * 0.55 + metrics.mid * 0.30 + metrics.high * 0.15
             val surge = metrics.beat * 1.10 + metrics.kick * 0.45
             (1.0 + timeScale * ((energy - 0.32) * 0.85 + surge * 0.80)).coerceIn(0.35, 3.0)
         }
+        speedMult *= (1.0 - 0.65 * metrics.idleLevel)
         audioTimeSec += dtSec.toDouble() * speedMult
         val tSec = audioTimeSec.toFloat()
         val simDtSec = (dtSec * speedMult.toFloat().coerceIn(0.5f, 2.0f)).coerceIn(0.001f, 0.05f)
@@ -710,8 +750,39 @@ class VisualizerRenderer(
         val dst = ping
         val src = 1 - ping
 
+        if (activePreset != lastDrawnPreset) {
+            if (lastDrawnPreset >= 0 && !isBenchmarking && fboAllocated) {
+                val fromPm = (lastDrawnPreset == PRESET_NAMES.lastIndex && ProjectMBridge.nativeLoaded && pmFbo != 0)
+                if (!fromPm || screenW > PM_FBO_W) {
+                    val outFbo = if (fromPm) pmFbo else fboIds[src]
+                    val outW = if (fromPm) PM_FBO_W else activeFboWidth
+                    val outH = if (fromPm) PM_FBO_H else activeFboHeight
+                    GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, outFbo)
+                    GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, fboIds[2])
+                    GLES30.glBlitFramebuffer(
+                        0, 0, outW, outH,
+                        0, 0, activeFboWidth, activeFboHeight,
+                        GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_LINEAR
+                    )
+                    GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, 0)
+                    GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0)
+                    transAlpha = 1.0f
+                }
+            }
+            lastDrawnPreset = activePreset
+        } else if (transAlpha > 0f) {
+            transAlpha = (transAlpha - dtSec / 1.4f).coerceAtLeast(0f)
+        }
+        val smoothMix = transAlpha * transAlpha * (3f - 2f * transAlpha)
+        val ambientDim = if (isBenchmarking) 1f else (1f - 0.78f * metrics.idleLevel).coerceIn(0.20f, 1f)
+        val tintWarm = if (timbreColorEnabled && !isBenchmarking) (0.5f - metrics.centroid) * 0.16f else 0f
+        val tintR = (1f + tintWarm).coerceIn(0.90f, 1.12f)
+        val tintG = 1f
+        val tintB = (1f - tintWarm).coerceIn(0.90f, 1.12f)
+
         if (activePreset == PRESET_NAMES.lastIndex && projectM != null && ProjectMBridge.nativeLoaded) {
-            if (screenW <= PM_FBO_W) {
+            val needCompose = smoothMix > 0.001f || ambientDim < 0.998f || (timbreColorEnabled && !isBenchmarking)
+            if (screenW <= PM_FBO_W && !needCompose && overlayMode == 0) {
                 // Direct-to-FBO-0 at 540p
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                 GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateDefaultColor, 0)
@@ -728,7 +799,10 @@ class VisualizerRenderer(
                 GLES30.glDisable(GLES30.GL_BLEND)
                 GLES30.glDisable(GLES30.GL_DEPTH_TEST)
                 GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-                blitFboToScreen(pmFbo, pmTex, PM_FBO_W, PM_FBO_H)
+                blitFboToScreen(pmFbo, pmTex, PM_FBO_W, PM_FBO_H, smoothMix, ambientDim, tintR, tintG, tintB)
+                if (overlayMode in 1..3 && !isBenchmarking) {
+                    drawForegroundOverlay(overlayMode, pal, metrics, snap.bands64, texBytes, ambientDim)
+                }
             }
             val tEndNs = System.nanoTime()
             tTexSumNs += (t1Ns - t0Ns)
@@ -819,15 +893,18 @@ class VisualizerRenderer(
             drawCrtVectorBeam(pal, metrics, texBytes)
         }
 
-        // Pass 2: Blit FBO to framebuffer 0 (glBlitFramebuffer + invalidate, auto-fallback to blitProg)
+        // Pass 2: Blit FBO to framebuffer 0 (glBlitFramebuffer fast path or crossfade/ambient/timbre compose pass)
         val t2Ns = System.nanoTime()
-        blitFboToScreen(targetFbo, targetTex, activeFboWidth, activeFboHeight)
+        blitFboToScreen(targetFbo, targetTex, activeFboWidth, activeFboHeight, smoothMix, ambientDim, tintR, tintG, tintB)
         val t3Ns = System.nanoTime()
 
         if (activePreset == 5 || activePreset == 9 || activePreset == 17) {
             drawLineOverlay(activePreset, pal, tSec, metrics, texBytes)
         } else if (activePreset == 14 && supportsCompute && particleSsbo != 0) {
             drawComputeParticles(pal, metrics)
+        }
+        if (overlayMode in 1..3 && !isBenchmarking) {
+            drawForegroundOverlay(overlayMode, pal, metrics, snap.bands64, texBytes, ambientDim)
         }
         val t4Ns = System.nanoTime()
 
@@ -1013,6 +1090,141 @@ class VisualizerRenderer(
 
         GLES30.glDisableVertexAttribArray(crtLineAPos)
         GLES30.glDisableVertexAttribArray(crtLineABright)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun drawForegroundOverlay(
+        mode: Int,
+        pal: ColorPalette.PaletteDef,
+        metrics: AudioAnalyzer.FrameMetrics,
+        bands64: FloatArray,
+        tex: ByteArray,
+        ambientDim: Float,
+    ) {
+        val aspect = screenH.toFloat() / screenW.toFloat()
+        val glowRgb = if (pal.useOverride) pal.b else floatArrayOf(0.18f, 0.85f, 1.0f)
+        val coreRgb = if (pal.useOverride) pal.c else floatArrayOf(0.90f, 0.97f, 1.0f)
+        val pulse = (0.78f + 0.40f * metrics.beat) * ambientDim
+
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
+        GLES30.glUseProgram(lineProg)
+
+        when (mode) {
+            1 -> { // Triggered Scope across lower third
+                val count = 128
+                for (i in 0 until count) {
+                    val frac = i.toFloat() / (count - 1)
+                    val xIdx = (i * (AudioAnalyzer.TEX_WIDTH - 1)) / (count - 1)
+                    val wl = ((tex[AudioAnalyzer.TEX_WIDTH + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+                    val wr = ((tex[AudioAnalyzer.TEX_WIDTH * 2 + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+                    overlayArr[i * 2] = -0.88f + frac * 1.76f
+                    overlayArr[i * 2 + 1] = (-0.70f + 0.5f * (wl + wr) * 0.18f).coerceIn(-0.96f, -0.35f)
+                }
+                overlayBuf.clear()
+                overlayBuf.put(overlayArr, 0, count * 2)
+                overlayBuf.position(0)
+                GLES30.glEnableVertexAttribArray(lineAPos)
+                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+
+                GLES30.glLineWidth(5.5f)
+                GLES30.glUniform4f(lineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.45f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, count)
+
+                GLES30.glLineWidth(2.0f)
+                GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.92f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, count)
+            }
+            2 -> { // Minimal 64-bar bottom spectrum
+                val bars = 64
+                for (i in 0 until bars) {
+                    val x = -0.90f + (i.toFloat() / (bars - 1)) * 1.80f
+                    val h = (bands64[i] * 0.36f).coerceIn(0.01f, 0.42f)
+                    overlayArr[i * 4 + 0] = x
+                    overlayArr[i * 4 + 1] = -0.94f
+                    overlayArr[i * 4 + 2] = x
+                    overlayArr[i * 4 + 3] = -0.94f + h
+                }
+                overlayBuf.clear()
+                overlayBuf.put(overlayArr, 0, bars * 4)
+                overlayBuf.position(0)
+                GLES30.glEnableVertexAttribArray(lineAPos)
+                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+
+                GLES30.glLineWidth(6.0f)
+                GLES30.glUniform4f(lineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.48f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 0, bars * 2)
+
+                GLES30.glLineWidth(2.4f)
+                GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.92f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 0, bars * 2)
+            }
+            3 -> { // Corner Mid-Side Goniometer + Stereo VU bars (bottom-right)
+                // Crosshair + VU rail guides (8 verts = 4 lines)
+                val cx = 0.66f
+                val cy = -0.68f
+                val rad = 0.19f
+                val gGuides = floatArrayOf(
+                    cx - rad * aspect, cy - rad, cx + rad * aspect, cy + rad,
+                    cx - rad * aspect, cy + rad, cx + rad * aspect, cy - rad,
+                    0.87f, -0.88f, 0.87f, -0.48f,
+                    0.91f, -0.88f, 0.91f, -0.48f,
+                )
+                overlayBuf.clear()
+                overlayBuf.put(gGuides, 0, gGuides.size)
+                overlayBuf.position(0)
+                GLES30.glEnableVertexAttribArray(lineAPos)
+                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                GLES30.glLineWidth(1.2f)
+                GLES30.glUniform4f(lineUCol, 0.35f, 0.55f, 0.72f, 0.35f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 0, 8)
+
+                // 64-pt goniometer trace
+                val gCount = 64
+                for (i in 0 until gCount) {
+                    val xIdx = (i * (AudioAnalyzer.TEX_WIDTH - 1)) / (gCount - 1)
+                    val wl = ((tex[AudioAnalyzer.TEX_WIDTH + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+                    val wr = ((tex[AudioAnalyzer.TEX_WIDTH * 2 + xIdx].toInt() and 0xFF) / 127.5f) - 1f
+                    val side = (wl - wr) * 0.707f
+                    val mid = (wl + wr) * 0.707f
+                    overlayArr[i * 2] = (cx + side * rad * aspect).coerceIn(0.48f, 0.84f)
+                    overlayArr[i * 2 + 1] = (cy + mid * rad).coerceIn(-0.90f, -0.46f)
+                }
+                overlayBuf.clear()
+                overlayBuf.put(overlayArr, 0, gCount * 2)
+                overlayBuf.position(0)
+                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+
+                GLES30.glLineWidth(3.8f)
+                GLES30.glUniform4f(lineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.50f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, gCount)
+
+                GLES30.glLineWidth(1.6f)
+                GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.94f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, gCount)
+
+                // Stereo VU bars + Peak ticks
+                val hL = (metrics.rmsL * 1.35f).coerceIn(0.02f, 1f) * 0.40f
+                val hR = (metrics.rmsR * 1.35f).coerceIn(0.02f, 1f) * 0.40f
+                val pL = metrics.peakL.coerceIn(0f, 1f) * 0.40f
+                val pR = metrics.peakR.coerceIn(0f, 1f) * 0.40f
+                val vuLines = floatArrayOf(
+                    0.87f, -0.88f, 0.87f, -0.88f + hL,
+                    0.91f, -0.88f, 0.91f, -0.88f + hR,
+                    0.858f, -0.88f + pL, 0.882f, -0.88f + pL,
+                    0.898f, -0.88f + pR, 0.922f, -0.88f + pR,
+                )
+                overlayBuf.clear()
+                overlayBuf.put(vuLines, 0, vuLines.size)
+                overlayBuf.position(0)
+                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                GLES30.glLineWidth(5.0f)
+                GLES30.glUniform4f(lineUCol, glowRgb[0], glowRgb[1], glowRgb[2], 0.92f * ambientDim)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 0, 8)
+            }
+        }
+
+        GLES30.glDisableVertexAttribArray(lineAPos)
         GLES30.glDisable(GLES30.GL_BLEND)
     }
 
@@ -1253,7 +1465,22 @@ class VisualizerRenderer(
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
     }
 
-    private fun blitFboToScreen(srcFbo: Int, srcTex: Int, srcW: Int, srcH: Int) {
+    private fun blitFboToScreen(
+        srcFbo: Int,
+        srcTex: Int,
+        srcW: Int,
+        srcH: Int,
+        smoothMix: Float = 0f,
+        ambientDim: Float = 1f,
+        tintR: Float = 1f,
+        tintG: Float = 1f,
+        tintB: Float = 1f,
+    ) {
+        val needCompose = smoothMix > 0.001f || ambientDim < 0.998f || (timbreColorEnabled && !isBenchmarking)
+        if (needCompose) {
+            drawComposeBlitTex(srcTex, smoothMix, ambientDim, tintR, tintG, tintB)
+            return
+        }
         if (useGlBlit) {
             if (!blitChecked) {
                 while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
@@ -1282,6 +1509,30 @@ class VisualizerRenderer(
         } else {
             drawQuadBlitTex(srcTex)
         }
+    }
+
+    private fun drawComposeBlitTex(
+        srcTex: Int,
+        mixOld: Float,
+        ambientDim: Float,
+        tintR: Float,
+        tintG: Float,
+        tintB: Float,
+    ) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateDefaultColor, 0)
+        GLES30.glViewport(0, 0, screenW, screenH)
+        GLES30.glUseProgram(composeProg)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
+        GLES30.glUniform1i(compBlitUTex, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTex[2])
+        GLES30.glUniform1i(compBlitUOldTex, 1)
+        GLES30.glUniform1f(compBlitUMix, mixOld)
+        GLES30.glUniform1f(compBlitUDim, ambientDim)
+        GLES30.glUniform3f(compBlitUTint, tintR, tintG, tintB)
+        drawQuad(compBlitAPos)
     }
 
     private fun drawQuadBlitTex(srcTex: Int) {
@@ -1440,6 +1691,25 @@ uniform sampler2D uTex;
 out vec4 fragColor;
 void main() {
     fragColor = texture(uTex, vUv);
+}
+"""
+
+private const val FS_COMPOSE = """#version 300 es
+precision mediump float;
+in highp vec2 vUv;
+uniform sampler2D uTex;
+uniform sampler2D uOldTex;
+uniform float uMix;
+uniform float uDim;
+uniform vec3 uTint;
+out vec4 fragColor;
+void main() {
+    vec3 col = texture(uTex, vUv).rgb;
+    if (uMix > 0.001) {
+        vec3 oldCol = texture(uOldTex, vUv).rgb;
+        col = mix(col, oldCol, uMix);
+    }
+    fragColor = vec4(col * uTint * uDim, 1.0);
 }
 """
 

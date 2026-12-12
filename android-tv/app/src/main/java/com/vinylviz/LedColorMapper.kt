@@ -10,6 +10,7 @@ import kotlin.math.sin
 class LedColorMapper(initialLedCount: Int = 60) {
     @Volatile var ledCount: Int = initialLedCount.coerceIn(1, 300)
         private set
+    @Volatile var timbreColorEnabled: Boolean = true
     private var packet = ByteArray(8 + ledCount * 3)
     private var smoothRgb = FloatArray(ledCount * 3)
 
@@ -73,15 +74,21 @@ class LedColorMapper(initialLedCount: Int = 60) {
             else -> 0.85f // MilkDrop Native .milk (projectM)
         }
 
+        val timbreShift = if (timbreColorEnabled) (metrics.centroid - 0.5f) * 0.14f else 0f
+        val overrideShift = if (timbreColorEnabled) (metrics.centroid - 0.5f) * 0.18f else 0f
+        val shimmerDesat = if (timbreColorEnabled) metrics.flatness * 0.22f else 0f
+        val bpmPulse = if (metrics.bpm > 1f) (1f - metrics.beatPhase) * 0.14f else 0f
+        val idle = metrics.idleLevel.coerceIn(0f, 1f)
+
         val half = ledCount / 2f
         for (i in 0 until ledCount) {
             val norm = abs(i - half) / half // symmetric center-out
             val bandIdx = (norm * 48f).toInt().coerceIn(0, 63)
-            val energy = (bands64[bandIdx] * 0.8f + metrics.beat * 0.45f).coerceIn(0f, 1f)
+            val energy = (bands64[bandIdx] * 0.8f + metrics.beat * 0.45f + bpmPulse).coerceIn(0f, 1f)
             val valBright = (0.06f + energy * 0.94f).coerceIn(0f, 1f)
 
             val rgb = if (palette.useOverride) {
-                val waveT = (norm * 0.85f + 0.15f * sin(timeSec * 1.1f + i * 0.12f)).coerceIn(0f, 1f)
+                val waveT = (norm * 0.85f + 0.15f * sin(timeSec * 1.1f + i * 0.12f) + overrideShift).coerceIn(0f, 1f)
                 val prgb = ColorPalette.sampleRgb(palette, waveT)
                 intArrayOf(
                     (prgb[0] * valBright * 255f).toInt(),
@@ -89,9 +96,19 @@ class LedColorMapper(initialLedCount: Int = 60) {
                     (prgb[2] * valBright * 255f).toInt(),
                 )
             } else {
-                val hue = (baseHue + norm * 0.28f + 0.08f * sin(timeSec * 0.9f + i * 0.1f))
-                val sat = (0.85f - metrics.beat * 0.25f).coerceIn(0.4f, 1f)
+                val hue = (baseHue + timbreShift + norm * 0.28f + 0.08f * sin(timeSec * 0.9f + i * 0.1f))
+                val sat = (0.85f - metrics.beat * 0.25f - shimmerDesat).coerceIn(0.35f, 1f)
                 hsvToRgb(hue, sat, valBright)
+            }
+
+            if (idle > 0.01f) {
+                val breath = 0.14f + 0.06f * sin(timeSec * 0.8f + i * 0.08f)
+                val warmR = 255f * breath
+                val warmG = 122f * breath
+                val warmB = 28f * breath
+                rgb[0] = (rgb[0] * (1f - idle) + warmR * idle).toInt()
+                rgb[1] = (rgb[1] * (1f - idle) + warmG * idle).toInt()
+                rgb[2] = (rgb[2] * (1f - idle) + warmB * idle).toInt()
             }
 
             val base = i * 3

@@ -2,6 +2,15 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [3.4.0] - 2026-12-12
+### Added
+- **Rising Zero-Crossing Waveform Trigger (`AudioAnalyzer.kt`):** Hysteresis-armed positive zero-crossing trigger across recent samples stabilizes oscilloscope traces on basslines and vocals while keeping a shared L/R offset so XY stereo Lissajous presets preserve exact phase.
+- **Beat-Synced Auto-Cycle & Smooth Crossfade (`VisualizerRenderer.kt`):** Auto-Cycle now offers *OFF*, *Beat-Synced (18–26s)* (switching on kicks/drops or quiet breaks), and *Fixed 20s* modes with a 1.4-second FBO snapshot crossfade compose pass between presets.
+- **Vinyl Side-End Ambient Idle Mode:** Automatically detects >8 seconds of silence between LP sides to dim shaders and crossfade WS2812B LEDs into a gentle warm-amber breathing glow, waking immediately when the needle drops on Side B.
+- **Spectral Centroid & Flatness Timbre Color:** Computes brightness centroid (`180 Hz – 4.8 kHz`) and percussive flatness (`93 Hz – 9.4 kHz`) off-thread to subtly warm deep bass / cool bright cymbals across both OpenGL output (`tint`) and WS2812B LEDs.
+- **Lightweight Foreground Overlays:** Added an optional 60-FPS geometry overlay layer (*Triggered Scope*, *Bottom Spectrum*, *Corner VU+Scope*) selectable from Settings on top of any of the 23 presets.
+- **Live BPM & Quarter-Note `beatPhase` PLL:** Tracks median kick inter-onset intervals (`65–185 BPM`), displaying live BPM in the HUD and DSP menu and pulsing WS2812B strips in tempo lockstep.
+
 ## [3.3.0] - 2026-12-12
 ### Added
 - **2048-Point Radix-2 FFT & Studio DSP Pipeline (`AudioAnalyzer.kt`):**

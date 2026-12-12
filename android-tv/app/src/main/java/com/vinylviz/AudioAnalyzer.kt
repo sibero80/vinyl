@@ -91,9 +91,22 @@ class AudioAnalyzer {
     @Volatile var spatialSmooth = 0.35f
     @Volatile var onsetSensitivity = 1.0f
     @Volatile var audioTimeScale = 1.0f
+    @Volatile var scopeTriggerEnabled = true
+    @Volatile var ambientIdleEnabled = true
 
     private var agcMult = 1.0f
     private var lastSnapshotNs = 0L
+    private var silenceSec = 0f
+    private var curIdleLevel = 0f
+    private var smoothCentroid = 0.5f
+    private var smoothFlatness = 0.2f
+    private var lastKickNs = 0L
+    private val ioiRing = FloatArray(8)
+    private var ioiCount = 0
+    private var ioiIdx = 0
+    private var estBpm = 0f
+    private var beatPhase = 0f
+    private var bpmHoldSec = 0f
     private var holdPeakL = 0f
     private var holdPeakR = 0f
     private var avgKickFlux = 0.005f
@@ -263,8 +276,46 @@ class AudioAnalyzer {
         }
         agcMultiplier = agcMult
 
+        if (ambientIdleEnabled) {
+            if (rawRms <= 0.008f) {
+                silenceSec = min(60f, silenceSec + dtSec)
+            } else if (rawRms > 0.012f) {
+                silenceSec = 0f
+            }
+            val targetIdle = if (silenceSec > 8f) ((silenceSec - 8f) / 5f).coerceIn(0f, 1f) else 0f
+            val rate = if (targetIdle > curIdleLevel) dtSec * 0.6f else dtSec * 3.5f
+            curIdleLevel += (targetIdle - curIdleLevel) * min(1f, rate)
+        } else {
+            silenceSec = 0f
+            curIdleLevel += (0f - curIdleLevel) * min(1f, dtSec * 4f)
+        }
+
         val effGain = (gain * agcMult).coerceIn(0.2f, 6.0f)
-        val waveOffset = FFT_SIZE - TEX_WIDTH
+
+        var waveStart = FFT_SIZE - TEX_WIDTH
+        if (scopeTriggerEnabled && rawRms > 0.01f) {
+            var armed = false
+            val hyst = -0.012f
+            var bestStart = -1
+            var prevM = 0.5f * (workL[512] + workR[512])
+            for (i in 513..(FFT_SIZE - TEX_WIDTH)) {
+                val curM = 0.5f * (workL[i] + workR[i])
+                if (prevM <= hyst) armed = true
+                if (armed && prevM < 0f && curM >= 0f) {
+                    bestStart = i
+                    armed = false
+                }
+                prevM = curM
+            }
+            if (bestStart >= 0) waveStart = bestStart
+        }
+        for (wIdx in 0 until TEX_WIDTH) {
+            val l = (workL[waveStart + wIdx] * effGain).coerceIn(-1f, 1f)
+            val r = (workR[waveStart + wIdx] * effGain).coerceIn(-1f, 1f)
+            tex[TEX_WIDTH + wIdx] = ((l * 0.5f + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte()
+            tex[TEX_WIDTH * 2 + wIdx] = ((r * 0.5f + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte()
+        }
+
         var sqSum = 0f
         var sqL = 0f
         var sqR = 0f
@@ -284,11 +335,6 @@ class AudioAnalyzer {
             val rev = bitRev[i]
             fftRe[rev] = mono * hann[i]
             fftIm[rev] = 0f
-            if (i >= waveOffset) {
-                val wIdx = i - waveOffset
-                tex[TEX_WIDTH + wIdx] = ((l * 0.5f + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte()
-                tex[TEX_WIDTH * 2 + wIdx] = ((r * 0.5f + 0.5f) * 255f).toInt().coerceIn(0, 255).toByte()
-            }
         }
 
         val rms = sqrt(sqSum / FFT_SIZE)
@@ -300,6 +346,32 @@ class AudioAnalyzer {
             val im = fftIm[b]
             mags[b] = sqrt(re * re + im * im)
         }
+
+        // Spectral centroid (180 Hz .. 4.8 kHz normalized 0..1) and flatness (93 Hz .. 9.4 kHz)
+        var centW = 0f
+        var centM = 0f
+        for (b in 1..682) {
+            val m = mags[b]
+            centW += b * m
+            centM += m
+        }
+        if (centM > 1e-4f) {
+            val cHz = (centW / centM) * (SAMPLE_RATE / FFT_SIZE)
+            val rawC = (ln(cHz.coerceIn(180f, 4800f) / 180f) / ln(4800f / 180f)).coerceIn(0f, 1f)
+            smoothCentroid += (rawC - smoothCentroid) * (1f - exp(-dtSec / 0.6f))
+        }
+        var flatLogSum = 0f
+        var flatLinSum = 0f
+        for (b in 4..400) {
+            val v = mags[b] + 1e-4f
+            flatLogSum += ln(v)
+            flatLinSum += v
+        }
+        val flatN = 397f
+        val geoMean = exp(flatLogSum / flatN)
+        val arithMean = flatLinSum / flatN
+        val rawFlat = (geoMean / arithMean).coerceIn(0f, 1f)
+        smoothFlatness += (rawFlat - smoothFlatness) * (1f - exp(-dtSec / 0.25f))
 
         // Map 1024 linear FFT bins -> 512 log-spaced columns with pink-noise tilt, dB floor, and Newtonian gravity
         val invNorm = 1f / (FFT_SIZE * 0.25f)
@@ -433,6 +505,44 @@ class AudioAnalyzer {
         curSnare = max(curSnare * exp(-dtSec * 11f), sHit)
         curHihat = max(curHihat * exp(-dtSec * 14f), hHit)
 
+        if (kHit > 0.30f && rawRms > 0.015f) {
+            if (lastKickNs == 0L) {
+                lastKickNs = nowNs
+            } else {
+                val ioi = (nowNs - lastKickNs) / 1e9f
+                if (ioi >= 0.26f) {
+                    lastKickNs = nowNs
+                    if (ioi <= 1.8f) {
+                        var adj = ioi
+                        while (adj < 0.36f) adj *= 2f
+                        while (adj > 0.84f) adj *= 0.5f
+                        ioiRing[ioiIdx] = adj
+                        ioiIdx = (ioiIdx + 1) % ioiRing.size
+                        ioiCount = min(ioiRing.size, ioiCount + 1)
+                        if (ioiCount >= 3) {
+                            val active = ioiRing.copyOf(ioiCount)
+                            active.sort()
+                            val medIoi = active[ioiCount / 2]
+                            val candBpm = (60f / medIoi).coerceIn(65f, 185f)
+                            estBpm = if (estBpm <= 1f) candBpm else estBpm * 0.82f + candBpm * 0.18f
+                            bpmHoldSec = 0f
+                            val err = if (beatPhase > 0.5f) beatPhase - 1f else beatPhase
+                            beatPhase = (beatPhase - err * 0.25f + 1f) % 1f
+                        }
+                    }
+                }
+            }
+        }
+        bpmHoldSec += dtSec
+        if (bpmHoldSec > 10f || curIdleLevel > 0.5f) {
+            estBpm = 0f
+            ioiCount = 0
+            lastKickNs = 0L
+        }
+        if (estBpm > 1f) {
+            beatPhase = (beatPhase + dtSec * (estBpm / 60f)) % 1f
+        }
+
         val beatHit = max(curKick, curSnare * 0.65f)
         val beatVal = max(beat * exp(-dtSec * 10f), beatHit)
         beat = beatVal
@@ -448,6 +558,7 @@ class AudioAnalyzer {
             bVal, mVal, hVal, beatVal, rms,
             rmsLVal, rmsRVal, holdPeakL, holdPeakR, corrVal,
             curKick, curSnare, curHihat,
+            smoothCentroid, smoothFlatness, curIdleLevel, estBpm, beatPhase,
         )
         target.metrics = fm
         publishedIdx = nextIdx
@@ -506,5 +617,10 @@ class AudioAnalyzer {
         val kick: Float = beat,
         val snare: Float = 0f,
         val hihat: Float = 0f,
+        val centroid: Float = 0.5f,
+        val flatness: Float = 0.2f,
+        val idleLevel: Float = 0f,
+        val bpm: Float = 0f,
+        val beatPhase: Float = 0f,
     )
 }
