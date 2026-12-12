@@ -10,6 +10,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.Surface
@@ -30,6 +35,13 @@ import java.io.FileDescriptor
 import java.io.PrintWriter
 
 class MainActivity : Activity() {
+    enum class UpDownMode(val label: String) {
+        GAIN("Gain"),
+        SUB_PRESET("Sub-Preset"),
+        PALETTE("Palette"),
+        AUTO_CYCLE("Auto-Cycle"),
+    }
+
     data class BtDeviceItem(val mac: String, val name: String, val paired: Boolean, val connected: Boolean)
     data class DspProfile(
         val name: String,
@@ -73,15 +85,30 @@ class MainActivity : Activity() {
     private lateinit var wizardListBox: LinearLayout
     private lateinit var benchResultBox: TextView
     private lateinit var sendspinInfoBox: TextView
+    private lateinit var lyricsView: TextView
+    private lateinit var playbackBarBox: LinearLayout
+    private lateinit var playbackBarHeader: TextView
+    private lateinit var playbackBarBtns: ArrayList<TextView>
 
     private lateinit var sendspinIdentity: PrefsIdentityStore
     private lateinit var sendspin: SendspinSatellite
     private lateinit var sendspinAdvertiser: SendspinAdvertiser
+    private lateinit var lyricsManager: LyricsManager
     @Volatile private var sendspinEnabled = true
     @Volatile private var sendspinMeta = SendspinMetadata()
     @Volatile private var sendspinStatus = SendspinStatus()
     @Volatile private var sendspinMdnsOk = false
     private var sendspinOverlayVisible = false
+    @Volatile private var lyricsEnabled = true
+    @Volatile private var activeLyrics = LyricsResult("")
+    private var requestedLyricsKey = ""
+    private var lastRenderedLyricsState = ""
+
+    private var upDownMode = UpDownMode.GAIN
+    private var playbackBarVisible = false
+    private var playbackBarSelected = 0
+    private var trackedHoldKey = 0
+    private var holdTriggered = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("vinylviz_prefs", MODE_PRIVATE) }
@@ -116,11 +143,29 @@ class MainActivity : Activity() {
     private val hideHudRunnable = Runnable {
         hudView.visibility = View.GONE
     }
+    private val holdRunnable = Runnable {
+        val k = trackedHoldKey
+        trackedHoldKey = 0
+        holdTriggered = true
+        when (k) {
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                val vals = UpDownMode.entries
+                upDownMode = vals[(upDownMode.ordinal + 1) % vals.size]
+                prefs.edit().putString("up_down_mode", upDownMode.name).apply()
+                showHud()
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                openPlaybackBar()
+            }
+        }
+    }
     private val uiTickRunnable = object : Runnable {
         override fun run() {
             if (hudView.visibility == View.VISIBLE) updateHudText()
             if (drawerVisible) refreshDrawer()
             if (dspVisible) refreshDspMenu()
+            if (playbackBarVisible) refreshPlaybackBar()
+            updateLyricsOverlay()
             updateBridgeHintVisibility()
             handler.postDelayed(this, 120)
         }
@@ -167,12 +212,18 @@ class MainActivity : Activity() {
         }
 
         sendspinEnabled = prefs.getBoolean("sendspin_enabled", true)
+        lyricsEnabled = prefs.getBoolean("ma_lyrics_enabled", true)
+        upDownMode = UpDownMode.entries.firstOrNull {
+            it.name == prefs.getString("up_down_mode", UpDownMode.GAIN.name)
+        } ?: UpDownMode.GAIN
+        lyricsManager = LyricsManager()
         sendspinIdentity = PrefsIdentityStore(prefs)
         sendspin = SendspinSatellite(
             identityStore = sendspinIdentity,
             clientName = "VinylViz TV",
             port = 8928,
-            softwareVersion = "4.2.0",
+            softwareVersion = "4.3.0",
+            log = { msg -> android.util.Log.i("VinylViz", "[Sendspin] $msg") },
         )
         sendspinAdvertiser = SendspinAdvertiser(applicationContext) { ok, msg ->
             sendspinMdnsOk = ok
@@ -197,6 +248,9 @@ class MainActivity : Activity() {
 
             override fun onStreamState(streaming: Boolean) {
                 engine.setSendspinStreaming(streaming)
+                if (!streaming) {
+                    handler.post { updateLyricsOverlay() }
+                }
             }
 
             override fun onVolumeChanged(volume: Int, muted: Boolean) {
@@ -205,7 +259,17 @@ class MainActivity : Activity() {
 
             override fun onMetadataChanged(meta: SendspinMetadata) {
                 val prevTitle = sendspinMeta.title
+                val prevKey = LyricsManager.makeTrackKey(sendspinMeta.title, sendspinMeta.artist)
                 sendspinMeta = meta
+                val nextKey = LyricsManager.makeTrackKey(meta.title, meta.artist)
+                if (meta.title.isNotBlank() && nextKey != prevKey) {
+                    activeLyrics = LyricsResult(nextKey)
+                    requestedLyricsKey = ""
+                    maybeFetchLyricsForCurrentTrack()
+                } else if (meta.title.isBlank()) {
+                    activeLyrics = LyricsResult("")
+                    requestedLyricsKey = ""
+                }
                 if (meta.title.isNotBlank() && meta.title != prevTitle) {
                     handler.post { showHud() }
                 }
@@ -213,6 +277,9 @@ class MainActivity : Activity() {
 
             override fun onStatusChanged(status: SendspinStatus) {
                 sendspinStatus = status
+                if (status.streaming) {
+                    maybeFetchLyricsForCurrentTrack()
+                }
                 if (sendspinOverlayVisible) {
                     handler.post { updateSendspinInfoText() }
                 }
@@ -377,7 +444,7 @@ class MainActivity : Activity() {
             setPadding(24, 12, 24, 14)
             background = cardBg(0xB8)
             gravity = Gravity.CENTER
-            text = "Demo Synth Active  •  Connect Pi Zero W (inner USB port) or stream via LAN UDP  •  OK: Menu  •  BACK: Hide"
+            text = "VinylViz Idle (Silent)  •  Stream via Music Assistant (Sendspin) or Pi USB Bridge  •  OK: Menu  •  BACK: Hide"
             visibility = View.GONE
         }
         root.addView(
@@ -389,7 +456,7 @@ class MainActivity : Activity() {
             ).apply { setMargins(36, 16, 36, 26) }
         )
 
-        // Left-side D-Pad Settings Drawer (17 compact rows)
+        // Left-side D-Pad Settings Drawer (18 compact rows)
         drawerBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(22, 16, 22, 16)
@@ -405,7 +472,7 @@ class MainActivity : Activity() {
         }
         drawerBox.addView(dTitle)
         drawerRows = ArrayList()
-        for (i in 0 until 17) {
+        for (i in 0 until 18) {
             val row = TextView(this).apply {
                 textSize = 13.5f
                 setPadding(16, 4, 16, 4)
@@ -419,7 +486,7 @@ class MainActivity : Activity() {
                 .apply { setMargins(36, 16, 20, 16) }
         )
 
-        // Left-side Live Audio Reactivity & DSP Tuning Sub-Menu (14 rows + live telemetry)
+        // Left-side Live Audio Reactivity & DSP Tuning Sub-Menu (15 rows + live telemetry)
         dspBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(22, 16, 22, 16)
@@ -435,7 +502,7 @@ class MainActivity : Activity() {
         }
         dspBox.addView(dspTitle)
         dspRows = ArrayList()
-        for (i in 0 until 14) {
+        for (i in 0 until 15) {
             val row = TextView(this).apply {
                 textSize = 13.5f
                 setPadding(16, 4, 16, 4)
@@ -519,6 +586,67 @@ class MainActivity : Activity() {
             )
         )
 
+        // Synced Karaoke Lyrics Overlay (Music Assistant Sendspin only)
+        lyricsView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setPadding(30, 14, 30, 14)
+            background = cardBg(0xB4)
+            visibility = View.GONE
+        }
+        root.addView(
+            lyricsView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { setMargins(48, 16, 48, 36) }
+        )
+
+        // Quick Playback Options Bar (opened by holding DOWN)
+        playbackBarBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(24, 14, 24, 16)
+            background = cardBg(0xEC)
+            visibility = View.GONE
+        }
+        playbackBarHeader = TextView(this).apply {
+            setTextColor(0xFF7BE0FF.toInt())
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(8, 0, 8, 10)
+        }
+        playbackBarBox.addView(playbackBarHeader)
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        playbackBarBtns = ArrayList()
+        for (i in 0 until 5) {
+            val b = TextView(this).apply {
+                textSize = 14f
+                setPadding(18, 8, 18, 8)
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(6, 0, 6, 0) }
+            playbackBarBtns.add(b)
+            btnRow.addView(b, lp)
+        }
+        playbackBarBox.addView(btnRow)
+        root.addView(
+            playbackBarBox,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { setMargins(28, 16, 28, 32) }
+        )
+
         setContentView(root)
     }
 
@@ -530,7 +658,8 @@ class MainActivity : Activity() {
             !dspVisible &&
             !wizardVisible &&
             !benchOverlayVisible &&
-            !sendspinOverlayVisible
+            !sendspinOverlayVisible &&
+            !playbackBarVisible
         val target = if (show) View.VISIBLE else View.GONE
         if (bridgeHintBox.visibility != target) {
             bridgeHintBox.visibility = target
@@ -655,6 +784,7 @@ class MainActivity : Activity() {
         val timbre = prefs.getBoolean("dsp_timbre", true)
         renderer.timbreColorEnabled = timbre
         ledMapper.timbreColorEnabled = timbre
+        renderer.melodyOrbEnabled = prefs.getBoolean("dsp_melody_orb", false)
     }
 
     private fun saveDspPrefs() {
@@ -671,6 +801,7 @@ class MainActivity : Activity() {
             .putFloat("dsp_motion", a.audioTimeScale)
             .putBoolean("dsp_trigger", a.scopeTriggerEnabled)
             .putBoolean("dsp_timbre", renderer.timbreColorEnabled)
+            .putBoolean("dsp_melody_orb", renderer.melodyOrbEnabled)
             .putBoolean("dsp_idle", a.ambientIdleEnabled)
             .putBoolean("dsp_rumble", a.rumbleFilterEnabled)
             .apply()
@@ -745,6 +876,7 @@ class MainActivity : Activity() {
             "Timbre Color Shift:  ${if (renderer.timbreColorEnabled) "ON" else "OFF"}",
             "Vinyl Side-End Idle:  ${if (a.ambientIdleEnabled) "ON" else "OFF"}",
             "Turntable 28Hz Rumble HPF:  ${if (a.rumbleFilterEnabled) "ON" else "OFF"}",
+            "Melody Orb Sphere:  ${if (renderer.melodyOrbEnabled) "ON" else "OFF"}",
             "Reset to Balanced Vinyl  [OK]",
         )
         for (i in dspRows.indices) {
@@ -838,10 +970,15 @@ class MainActivity : Activity() {
                 a.rumbleFilterEnabled = !a.rumbleFilterEnabled
                 saveDspPrefs()
             }
-            13 -> if (dir == 0) {
+            13 -> {
+                renderer.melodyOrbEnabled = !renderer.melodyOrbEnabled
+                saveDspPrefs()
+            }
+            14 -> if (dir == 0) {
                 a.scopeTriggerEnabled = true
                 renderer.timbreColorEnabled = true
                 ledMapper.timbreColorEnabled = true
+                renderer.melodyOrbEnabled = false
                 a.ambientIdleEnabled = true
                 a.rumbleFilterEnabled = true
                 applyDspProfile(defProf)
@@ -959,6 +1096,7 @@ class MainActivity : Activity() {
             "Raspberry Pi Wi-Fi:  $wifiDetail",
             "Bluetooth Emitter Wizard:  $btInfo",
             "Music Assistant (Sendspin):  $sendspinSummary  [◀/▶ Toggle • OK Token]",
+            "Music Assistant Lyrics:  ${if (lyricsEnabled) "ON (LRCLIB Synced)" else "OFF"}",
             "Audio Input Mode:  ${engine.mode}  (${engine.activeSourceLabel})",
             "Auto-Cycle Presets:  $cycleName",
             "GPU FPS Benchmark (${VisualizerRenderer.PRESET_NAMES.size} Presets):  Live $fpsStr fps  •  [OK to Run]",
@@ -1083,13 +1221,16 @@ class MainActivity : Activity() {
                 }
             }
             14 -> {
-                engine.cycleMode()
+                toggleLyricsEnabled()
             }
             15 -> {
+                engine.cycleMode()
+            }
+            16 -> {
                 renderer.autoCycleMode = (renderer.autoCycleMode + step + 4) % 4
                 prefs.edit().putInt("auto_cycle_mode", renderer.autoCycleMode).apply()
             }
-            16 -> if (dir == 0) {
+            17 -> if (dir == 0) {
                 closeDrawer()
                 triggerBenchmark()
                 return
@@ -1232,6 +1373,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        lyricsManager.shutdown()
         sendspinAdvertiser.stop()
         sendspin.stop()
         engine.stop()
@@ -1245,8 +1387,8 @@ class MainActivity : Activity() {
         val a = engine.analyzer
         val m = a.latestSnapshot().metrics
         writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} wmpSub=${renderer.wmpSubPreset} avsSub=${avs.presetIndex} pmSub=${projectM.presetIndex} pmSkipped=${projectM.skippedFailedCount} avsLoaded=${AvsBridge.nativeLoaded} pmLoaded=${ProjectMBridge.nativeLoaded} ov=${renderer.overlayMode} cycle=${renderer.autoCycleMode} ledPat=${ledMapper.patternIndex} favs=${favoriteSet.size} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive} bufMs=${String.format("%.0f", engine.audioBufferLatencyMs)} tracing=${renderer.isTracing}")
-        writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} knee=${a.softKneeEnabled} timbre=${renderer.timbreColorEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) rumble=${a.rumbleFilterEnabled} bpm=${String.format("%.1f", m.bpm)} key=${AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]} hype=${String.format("%.2f", m.hype)} kick=${String.format("%.2f", m.kick)} snare=${String.format("%.2f", m.snare)} hat=${String.format("%.2f", m.hihat)} melP=${String.format("%.2f", m.melodyPitch)} melS=${String.format("%.2f", m.melodyStrength)} melO=${String.format("%.2f", m.melodyOnset)} melPan=${String.format("%.2f", m.melodyPan)}")
-        writer.println("${prefix}VinylVizSendspin: enabled=$sendspinEnabled listening=${sendspinStatus.listening} mdns=$sendspinMdnsOk connected=${sendspinStatus.connected} server=${sendspinStatus.serverName} paired=${sendspinStatus.paired} streaming=${sendspinStatus.streaming} offsetMs=${String.format("%.2f", sendspinStatus.clockOffsetMs)} meta=${sendspinMeta.title}|${sendspinMeta.artist}")
+        writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} knee=${a.softKneeEnabled} timbre=${renderer.timbreColorEnabled} melOrb=${renderer.melodyOrbEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) rumble=${a.rumbleFilterEnabled} bpm=${String.format("%.1f", m.bpm)} key=${AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]} hype=${String.format("%.2f", m.hype)} kick=${String.format("%.2f", m.kick)} snare=${String.format("%.2f", m.snare)} hat=${String.format("%.2f", m.hihat)} melP=${String.format("%.2f", m.melodyPitch)} melS=${String.format("%.2f", m.melodyStrength)} melO=${String.format("%.2f", m.melodyOnset)} melPan=${String.format("%.2f", m.melodyPan)}")
+        writer.println("${prefix}VinylVizSendspin: enabled=$sendspinEnabled listening=${sendspinStatus.listening} mdns=$sendspinMdnsOk connected=${sendspinStatus.connected} server=${sendspinStatus.serverName} paired=${sendspinStatus.paired} streaming=${sendspinStatus.streaming} offsetMs=${String.format("%.2f", sendspinStatus.clockOffsetMs)} lyrics=$lyricsEnabled udMode=${upDownMode.name} meta=${sendspinMeta.title}|${sendspinMeta.artist}")
         writer.println("${prefix}VinylVizPi: $piSummary")
         if (renderer.isBenchmarking) {
             writer.println("${prefix}VinylVizBench: RUNNING")
@@ -1285,13 +1427,249 @@ class MainActivity : Activity() {
         } else {
             ""
         }
+        val cycleShort = when (renderer.autoCycleMode) {
+            1 -> "Beat"
+            2 -> "20s"
+            3 -> "Favs"
+            else -> "OFF"
+        }
+        val udHint = when (upDownMode) {
+            UpDownMode.GAIN -> "▲/▼ Gain ($gainStr)"
+            UpDownMode.SUB_PRESET -> "▲/▼ Sub-Preset"
+            UpDownMode.PALETTE -> "▲/▼ Palette ($palName)"
+            UpDownMode.AUTO_CYCLE -> "▲/▼ Auto-Cycle ($cycleShort)"
+        }
         hudView.text =
             "VinylViz  •  $pName  ($fpsStr fps$bpmStr)\n" +
             "${engine.activeSourceLabel}  |  Palette: $palName  |  ${engine.ledSyncLabel}  |  Gain: $gainStr$trackLine\n" +
-            "◀/▶ Preset   ▲/▼ Gain   OK Settings Menu   ▶❚❚ Auto-Cycle"
+            "◀/▶ Preset   $udHint   OK Menu (Hold: Switch)   Hold ▼ Playback"
+    }
+
+    private fun toggleLyricsEnabled() {
+        lyricsEnabled = !lyricsEnabled
+        prefs.edit().putBoolean("ma_lyrics_enabled", lyricsEnabled).apply()
+        if (lyricsEnabled) {
+            maybeFetchLyricsForCurrentTrack()
+        } else {
+            updateLyricsOverlay()
+        }
+    }
+
+    private fun maybeFetchLyricsForCurrentTrack() {
+        if (!lyricsEnabled || !sendspinStatus.streaming) return
+        val meta = sendspinMeta
+        if (meta.title.isBlank()) return
+        val key = LyricsManager.makeTrackKey(meta.title, meta.artist)
+        if (key == requestedLyricsKey) return
+        requestedLyricsKey = key
+        lyricsManager.fetchAsync(meta.title, meta.artist, meta.album, meta.durationMs) { res ->
+            if (LyricsManager.makeTrackKey(sendspinMeta.title, sendspinMeta.artist) == res.trackKey) {
+                activeLyrics = res
+                handler.post { updateLyricsOverlay() }
+            }
+        }
+    }
+
+    private fun updateLyricsOverlay() {
+        val shouldShow = lyricsEnabled &&
+            sendspinStatus.streaming &&
+            sendspinMeta.title.isNotBlank() &&
+            !activeLyrics.isEmpty &&
+            !drawerVisible &&
+            !dspVisible &&
+            !wizardVisible &&
+            !benchOverlayVisible &&
+            !sendspinOverlayVisible &&
+            !playbackBarVisible
+        if (!shouldShow) {
+            if (lyricsView.visibility != View.GONE) {
+                lyricsView.visibility = View.GONE
+                lastRenderedLyricsState = ""
+            }
+            return
+        }
+        val res = activeLyrics
+        val posMs = sendspinMeta.currentProgressMs(System.nanoTime() / 1000L)
+        if (res.synced.isNotEmpty()) {
+            val idx = LyricsManager.findActiveIndex(res.synced, posMs)
+            val stateKey = "S:$idx:${res.trackKey}"
+            if (stateKey != lastRenderedLyricsState) {
+                lastRenderedLyricsState = stateKey
+                val prevTxt = if (idx > 0) res.synced[idx - 1].text else ""
+                val curTxt = if (idx >= 0) res.synced[idx].text else "♪ ..."
+                val nextTxt = if (idx + 1 < res.synced.size) res.synced[idx + 1].text else ""
+                renderThreeLineLyrics(prevTxt, curTxt, nextTxt)
+            }
+        } else if (res.plain.isNotEmpty()) {
+            val dur = sendspinMeta.durationMs.coerceAtLeast(30_000L)
+            val idx = ((posMs.toDouble() / dur.toDouble()) * res.plain.size).toInt().coerceIn(0, res.plain.lastIndex)
+            val stateKey = "P:$idx:${res.trackKey}"
+            if (stateKey != lastRenderedLyricsState) {
+                lastRenderedLyricsState = stateKey
+                val prevTxt = if (idx > 0) res.plain[idx - 1] else ""
+                val curTxt = res.plain[idx]
+                val nextTxt = if (idx + 1 < res.plain.size) res.plain[idx + 1] else ""
+                renderThreeLineLyrics(prevTxt, curTxt, nextTxt)
+            }
+        }
+        if (lyricsView.visibility != View.VISIBLE) {
+            lyricsView.visibility = View.VISIBLE
+        }
+    }
+
+    private fun renderThreeLineLyrics(prev: String, cur: String, next: String) {
+        val sb = SpannableStringBuilder()
+        if (prev.isNotBlank()) {
+            val start = sb.length
+            sb.append(prev).append("\n")
+            sb.setSpan(ForegroundColorSpan(0x99CBD5E1.toInt()), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(RelativeSizeSpan(0.85f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val curDisplay = if (cur.isNotBlank()) cur else "♪"
+        val curStart = sb.length
+        sb.append(curDisplay)
+        val curEnd = sb.length
+        sb.setSpan(ForegroundColorSpan(Color.WHITE), curStart, curEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(StyleSpan(Typeface.BOLD), curStart, curEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(RelativeSizeSpan(1.18f), curStart, curEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (next.isNotBlank()) {
+            val start = sb.length
+            sb.append("\n").append(next)
+            sb.setSpan(ForegroundColorSpan(0x99CBD5E1.toInt()), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(RelativeSizeSpan(0.85f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        lyricsView.text = sb
+    }
+
+    private fun openPlaybackBar() {
+        playbackBarVisible = true
+        playbackBarSelected = 0
+        refreshPlaybackBar()
+        playbackBarBox.visibility = View.VISIBLE
+        updateLyricsOverlay()
+        updateBridgeHintVisibility()
+    }
+
+    private fun closePlaybackBar() {
+        playbackBarVisible = false
+        playbackBarBox.visibility = View.GONE
+        updateLyricsOverlay()
+        updateBridgeHintVisibility()
+    }
+
+    private fun refreshPlaybackBar() {
+        val titleStr = if (sendspinStatus.streaming && sendspinMeta.title.isNotBlank()) {
+            "♪ ${sendspinMeta.title}" + if (sendspinMeta.artist.isNotBlank()) " — ${sendspinMeta.artist}" else ""
+        } else {
+            "Playback Options  •  ${engine.activeSourceLabel}"
+        }
+        playbackBarHeader.text = "$titleStr   [◀/▶ Select • OK Activate • BACK/▲ Close]"
+        val playLabel = if (sendspinStatus.connected && sendspinStatus.streaming && sendspinStatus.playbackState == "playing") {
+            "❚❚ Pause"
+        } else {
+            "▶ Play"
+        }
+        val items = listOf(
+            playLabel,
+            "⏮ Prev",
+            "⏭ Next",
+            "Lyrics: ${if (lyricsEnabled) "ON" else "OFF"}",
+            "Input: ${engine.mode}",
+        )
+        for (i in playbackBarBtns.indices) {
+            val b = playbackBarBtns[i]
+            val sel = (i == playbackBarSelected)
+            b.text = items[i]
+            b.setTextColor(if (sel) 0xFF0A101D.toInt() else Color.WHITE)
+            b.setBackgroundColor(if (sel) 0xFF7BE0FF.toInt() else 0x33FFFFFF)
+            b.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+    }
+
+    private fun activatePlaybackBarSelection() {
+        when (playbackBarSelected) {
+            0 -> {
+                if (sendspinStatus.connected && sendspinStatus.streaming) {
+                    val cmd = if (sendspinStatus.playbackState == "playing") "pause" else "play"
+                    sendspin.sendControllerCommand(cmd)
+                } else {
+                    renderer.autoCycleMode = if (renderer.autoCycleMode == 0) 1 else 0
+                    prefs.edit().putInt("auto_cycle_mode", renderer.autoCycleMode).apply()
+                }
+            }
+            1 -> if (sendspinStatus.connected) sendspin.sendControllerCommand("previous")
+            2 -> if (sendspinStatus.connected) sendspin.sendControllerCommand("next")
+            3 -> toggleLyricsEnabled()
+            4 -> engine.cycleMode()
+        }
+        refreshPlaybackBar()
+        showHud()
+    }
+
+    private fun adjustQuickControl(step: Int) {
+        when (upDownMode) {
+            UpDownMode.GAIN -> {
+                engine.analyzer.gain = ((engine.analyzer.gain + step * 0.2f) * 10f).roundToInt().div(10f).coerceIn(0.4f, 4.0f)
+                dspProfileName = "Custom"
+                saveDspPrefs()
+            }
+            UpDownMode.SUB_PRESET -> {
+                when (renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)) {
+                    VisualizerRenderer.WMP_SUITE_PRESET_INDEX -> {
+                        val nextWmp = renderer.stepWmpSubPreset(step)
+                        prefs.edit().putInt("wmp_sub_preset", nextWmp).apply()
+                    }
+                    VisualizerRenderer.AVS_PRESET_INDEX -> {
+                        avs.stepPreset(step)
+                        prefs.edit().putInt("avs_sub_preset", avs.presetIndex).apply()
+                    }
+                    else -> {
+                        projectM.stepPreset(step)
+                        renderer.presetIndex = VisualizerRenderer.PROJECTM_PRESET_INDEX
+                        prefs.edit()
+                            .putInt("preset_idx", renderer.presetIndex)
+                            .putInt("pm_sub_preset", projectM.presetIndex)
+                            .apply()
+                    }
+                }
+            }
+            UpDownMode.PALETTE -> {
+                val n = ColorPalette.PALETTES.size
+                renderer.paletteIndex = (renderer.paletteIndex + step + n) % n
+                prefs.edit().putInt("palette_idx", renderer.paletteIndex).apply()
+            }
+            UpDownMode.AUTO_CYCLE -> {
+                renderer.autoCycleMode = (renderer.autoCycleMode + step + 4) % 4
+                prefs.edit().putInt("auto_cycle_mode", renderer.autoCycleMode).apply()
+            }
+        }
+        showHud()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (playbackBarVisible) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    playbackBarSelected = (playbackBarSelected - 1 + playbackBarBtns.size) % playbackBarBtns.size
+                    refreshPlaybackBar()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    playbackBarSelected = (playbackBarSelected + 1) % playbackBarBtns.size
+                    refreshPlaybackBar()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    activatePlaybackBarSelection()
+                    return true
+                }
+                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_DPAD_UP -> {
+                    closePlaybackBar()
+                    return true
+                }
+            }
+            return true
+        }
         if (sendspinOverlayVisible) {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
                 sendspinOverlayVisible = false
@@ -1425,20 +1803,19 @@ class MainActivity : Activity() {
                 return true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                engine.analyzer.gain = ((engine.analyzer.gain + 0.2f) * 10f).roundToInt().div(10f).coerceAtMost(4.0f)
-                dspProfileName = "Custom"
-                saveDspPrefs()
-                showHud()
+                adjustQuickControl(1)
                 return true
             }
-            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                engine.analyzer.gain = ((engine.analyzer.gain - 0.2f) * 10f).roundToInt().div(10f).coerceAtLeast(0.4f)
-                dspProfileName = "Custom"
-                saveDspPrefs()
-                showHud()
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                if ((event?.repeatCount ?: 0) == 0) {
+                    trackedHoldKey = keyCode
+                    holdTriggered = false
+                    handler.removeCallbacks(holdRunnable)
+                    handler.postDelayed(holdRunnable, 520L)
+                }
                 return true
             }
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MENU -> {
+            KeyEvent.KEYCODE_MENU -> {
                 openDrawer()
                 return true
             }
@@ -1481,5 +1858,25 @@ class MainActivity : Activity() {
             }
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            handler.removeCallbacks(holdRunnable)
+            val wasTracked = (trackedHoldKey == keyCode)
+            trackedHoldKey = 0
+            val alreadyHandled = holdTriggered
+            holdTriggered = false
+            if (wasTracked && !alreadyHandled && !drawerVisible && !dspVisible && !wizardVisible && !benchOverlayVisible && !sendspinOverlayVisible && !playbackBarVisible) {
+                if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    adjustQuickControl(-1)
+                } else {
+                    openDrawer()
+                }
+                return true
+            }
+            if (alreadyHandled) return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 }

@@ -855,17 +855,19 @@ class AudioEngine(
                     lastLogMs = now
                 }
                 val demo = demoTrackPcm
-                val usingDemoTrack = demo != null && demo.size >= 4
+                val usingDemoTrack = (mode == InputMode.DEMO) && demo != null && demo.size >= 4
                 activeRate = OUT_RATE
                 activeSourceLabel = when (mode) {
                     InputMode.DEMO -> if (usingDemoTrack) "DEMO TRACK" else "DEMO SYNTH"
-                    InputMode.USB -> if (usbTransport.isConnected) "USB IDLE" else "WAIT USB -> DEMO"
-                    InputMode.UDP -> "WAIT UDP -> DEMO"
-                    InputMode.SENDSPIN -> "WAIT MUSIC ASST -> DEMO"
-                    InputMode.AUTO -> if (usingDemoTrack) "AUTO (DEMO TRACK)" else "AUTO (DEMO SYNTH)"
+                    InputMode.USB -> if (usbTransport.isConnected) "USB IDLE (SILENT)" else "WAIT USB"
+                    InputMode.UDP -> "WAIT UDP"
+                    InputMode.SENDSPIN -> "WAIT MUSIC ASST"
+                    InputMode.AUTO -> "IDLE (WAITING FOR AUDIO)"
                 }
                 var curDemoSec = -1f
-                if (usingDemoTrack) {
+                if (mode != InputMode.DEMO) {
+                    outPcm.fill(0)
+                } else if (usingDemoTrack) {
                     val pcmDemo = demo!!
                     val totalDemoFrames = pcmDemo.size / 2
                     curDemoSec = demoFrameIdx.toFloat() / OUT_RATE

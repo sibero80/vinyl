@@ -2,6 +2,16 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [4.3.0] - 2026-12-12
+### Added & Fixed
+- **Auto-Cycle Engine Fix (`VisualizerRenderer.kt`):** Fixed an issue where `Auto-Cycle` (`Beat-Synced All` / `Fixed 20s All`) remained inside `#35 WMP: Classic Suite` instead of advancing to `#36 Winamp Native (AVS)`, `#37 MilkDrop Native (projectM)`, and wrapping back to `#1`. Multi-preset slots (`#35–#37`) now step one sub-preset and then continue cleanly across all 37 slots.
+- **TV Remote Hold Shortcuts & Playback Bar (`MainActivity.kt`):**
+  - **Hold `OK` (Center):** Switches quick `▲ / ▼` button behavior between **Gain**, **Sub-Preset** (navigates WMP Suite / AVS / MilkDrop sub-presets directly without opening the drawer), **Palette**, and **Auto-Cycle**.
+  - **Hold `▼` (Down):** Opens a bottom **Playback Options Bar** (`▶ Play / ❚❚ Pause`, `⏮ Prev`, `⏭ Next`, `Lyrics: ON/OFF`, `Input Mode`).
+- **Synced Sing-Along Lyrics for Music Assistant (`LyricsManager.kt`, `SendspinSatellite.kt`):** Queries free, keyless LRCLIB (`lrclib.net`) exclusively during active Music Assistant Sendspin playback and renders a 3-line synchronized karaoke overlay timed against `track_progress` + `playback_speed` (toggleable in Settings Row 15 or the Playback Bar).
+- **DSP Toggle for Melody Orb Sphere (`VisualizerRenderer.kt`, `MainActivity.kt`):** Added a persistent **Melody Orb Sphere** toggle (`OFF` by default in `Audio Reactivity & DSP` Row 14) so classic Winamp, WMP, and Locomotion presets stay true to their original visuals unless enabled.
+- **Silent Idle by Default (`AudioEngine.kt`):** Idle `AUTO`, `USB`, `UDP`, and `SENDSPIN` modes now stay silent (`IDLE (WAITING FOR AUDIO)`) instead of looping the built-in demo song automatically; demo playback runs strictly when `Audio Input Mode` is switched to `DEMO`.
+
 ## [4.2.0] - 2026-12-12
 ### Added
 - **Music Assistant Sendspin v1 Satellite (`com.vinylviz.sendspin.*`, `AudioEngine.kt`, `MainActivity.kt`):**

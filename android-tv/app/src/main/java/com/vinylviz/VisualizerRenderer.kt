@@ -148,6 +148,7 @@ class VisualizerRenderer(
         val uOnsets: Int,
         val uMood: Int,
         val uMelody: Int,
+        val uMelodyOrb: Int,
         val uWarpMode: Int,
         val uWarpZoom: Int,
         val uWarpParam: Int,
@@ -180,6 +181,9 @@ class VisualizerRenderer(
         }
     @Volatile var overlayMode = 0 // 0=Off, 1=Triggered Scope, 2=Bottom Spectrum, 3=Corner VU+Scope
     @Volatile var timbreColorEnabled = true
+    @Volatile var melodyOrbEnabled = false
+    private var subCycleCount = 0
+    @Volatile private var lastCyclePreset = -1
     @Volatile var renderQuality = 1 // 0=540p, 1=720p HWC, 2=900p Crisp, 3=1080p Native
         private set
     @Volatile var activeFboWidth = 1280
@@ -487,7 +491,7 @@ class VisualizerRenderer(
         val fmts = IntArray(1)
         GLES30.glGetIntegerv(GLES30.GL_NUM_PROGRAM_BINARY_FORMATS, fmts, 0)
         canCacheProgramBinary = (cacheDir != null && fmts[0] > 0)
-        shaderCacheDir = if (canCacheProgramBinary) File(cacheDir, "mali_shader_cache_v2").apply { mkdirs() } else null
+        shaderCacheDir = if (canCacheProgramBinary) File(cacheDir, "mali_shader_cache_v3").apply { mkdirs() } else null
         shaderCacheHits = 0
         shaderCacheTotal = 0
 
@@ -602,6 +606,7 @@ class VisualizerRenderer(
                     uOnsets = GLES30.glGetUniformLocation(p, "uOnsets"),
                     uMood = GLES30.glGetUniformLocation(p, "uMood"),
                     uMelody = GLES30.glGetUniformLocation(p, "uMelody"),
+                    uMelodyOrb = GLES30.glGetUniformLocation(p, "uMelodyOrb"),
                     uWarpMode = GLES30.glGetUniformLocation(p, "uWarpMode"),
                     uWarpZoom = GLES30.glGetUniformLocation(p, "uWarpZoom"),
                     uWarpParam = GLES30.glGetUniformLocation(p, "uWarpParam"),
@@ -904,6 +909,10 @@ class VisualizerRenderer(
 
         val nowMs = System.currentTimeMillis()
         if (!isBenchmarking && autoCycleMode != 0) {
+            if (presetIndex != lastCyclePreset) {
+                subCycleCount = 0
+                lastCyclePreset = presetIndex
+            }
             val elapsedMs = nowMs - lastCycleMs
             val beatReady = (elapsedMs >= 18_000L && (metrics.kick > 0.55f || metrics.beat > 0.68f)) ||
                 (elapsedMs >= 20_000L && metrics.rms < 0.05f) ||
@@ -923,14 +932,30 @@ class VisualizerRenderer(
                             PROJECTM_PRESET_INDEX -> if (projectM != null && projectM.presetCount > 1) projectM.stepPreset(1)
                         }
                         presetIndex = nextFav
+                        lastCyclePreset = nextFav
                     }
                 } else {
                     val curNorm = presetIndex.mod(PRESET_NAMES.size)
-                    when {
-                        curNorm == WMP_SUITE_PRESET_INDEX -> stepWmpSubPreset(1)
-                        curNorm == AVS_PRESET_INDEX && avs != null && avs.presetCount > 1 -> avs.stepPreset(1)
-                        curNorm == PROJECTM_PRESET_INDEX && projectM != null && projectM.presetCount > 1 -> projectM.stepPreset(1)
-                        else -> presetIndex = (presetIndex + 1) % PRESET_NAMES.size
+                    val isMultiSub = (curNorm == WMP_SUITE_PRESET_INDEX) ||
+                        (curNorm == AVS_PRESET_INDEX && avs != null && avs.presetCount > 1) ||
+                        (curNorm == PROJECTM_PRESET_INDEX && projectM != null && projectM.presetCount > 1)
+                    if (isMultiSub && subCycleCount < 1) {
+                        when (curNorm) {
+                            WMP_SUITE_PRESET_INDEX -> stepWmpSubPreset(1)
+                            AVS_PRESET_INDEX -> avs?.stepPreset(1)
+                            PROJECTM_PRESET_INDEX -> projectM?.stepPreset(1)
+                        }
+                        subCycleCount++
+                    } else {
+                        subCycleCount = 0
+                        val nextIdx = (curNorm + 1) % PRESET_NAMES.size
+                        when (nextIdx) {
+                            WMP_SUITE_PRESET_INDEX -> stepWmpSubPreset(1)
+                            AVS_PRESET_INDEX -> if (avs != null && avs.presetCount > 1) avs.stepPreset(1)
+                            PROJECTM_PRESET_INDEX -> if (projectM != null && projectM.presetCount > 1) projectM.stepPreset(1)
+                        }
+                        presetIndex = nextIdx
+                        lastCyclePreset = nextIdx
                     }
                 }
                 lastCycleMs = nowMs
@@ -1159,6 +1184,7 @@ class VisualizerRenderer(
         if (locs.uOnsets >= 0) GLES30.glUniform4f(locs.uOnsets, metrics.kick, metrics.snare, metrics.hihat, metrics.corr)
         if (locs.uMood >= 0) GLES30.glUniform4f(locs.uMood, metrics.centroid, metrics.flatness, metrics.hype, metrics.chromaHue)
         if (locs.uMelody >= 0) GLES30.glUniform4f(locs.uMelody, metrics.melodyPitch, metrics.melodyStrength, metrics.melodyOnset, metrics.melodyPan)
+        if (locs.uMelodyOrb >= 0) GLES30.glUniform1f(locs.uMelodyOrb, if (melodyOrbEnabled) 1f else 0f)
         if (locs.uWmpCfg >= 0) {
             val wp = WMP_SUITE_PRESETS[wmpIdx]
             GLES30.glUniform4f(locs.uWmpCfg, wp.shift.toFloat(), wp.draw.toFloat(), wp.decay, wp.seed)
@@ -2755,6 +2781,7 @@ uniform vec4 uVuData;
 uniform vec4 uOnsets;
 uniform vec4 uMood;
 uniform vec4 uMelody;
+uniform float uMelodyOrb;
 out vec4 fragColor;
 
 float fft(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.16)).r; }
@@ -2765,6 +2792,7 @@ vec3 palCol(float hNative, float tPal, float lum) {
     return texture(uPalTex, vec2(x, 0.5)).rgb * lum;
 }
 vec3 melodyOrb(vec2 p, vec3 tint) {
+    if (uMelodyOrb < 0.5) return vec3(0.0);
     vec2 mPos = vec2(uMelody.w * 0.56, mix(-0.32, 0.34, uMelody.x));
     float md = length(p - mPos);
     float core = exp(-md * 11.0) * (0.04 + 0.95 * uMelody.y + 0.70 * uMelody.z);

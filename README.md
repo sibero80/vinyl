@@ -94,6 +94,8 @@ Optimized specifically for embedded TV GPUs (**ARM Mali-G31 MP2**): playback-hea
 - **Pi Wi-Fi Smart Radio Toggle (`ON` / `AUTO` / `OFF`):** On single-radio Pi Zero W boards, `AUTO` pauses Wi-Fi while Bluetooth A2DP is actively streaming over USB to eliminate 2.4 GHz stutter, and resumes Wi-Fi 20 seconds after playback stops.
 - **Friendly No-Bridge Banner:** Shows a dismissible setup hint on Demo Synth until a USB, Music Assistant Sendspin, or LAN UDP audio source starts.
 - **Music Assistant Sendspin v1 Satellite (`_sendspin._tcp` on port `8928`):** Automatically advertises VinylViz on your LAN so **Music Assistant** (including Spotify Connect, AirPlay, and local libraries) discovers VinylViz as a sample-synced TV speaker + visualizer + WS2812B Ambilight satellite. Supports zero-config unpaired streaming (`unpaired_access`) as well as optional `SP:0...` pairing tokens (`OK` on the **Music Assistant (Sendspin)** row in the Settings Drawer).
+- **Synced Music Assistant Lyrics (`LRCLIB`):** When streaming via Music Assistant, automatically displays a toggleable 3-line karaoke overlay synchronized to exact `track_progress` using free, keyless [LRCLIB](https://lrclib.net) timestamps (idle/turntable modes remain 100% offline with zero external queries).
+- **Silent Idle by Default:** Launches silently (`IDLE (WAITING FOR AUDIO)`) until Music Assistant, USB turntable audio, or LAN UDP starts streaming; built-in demo audio plays only when `Audio Input Mode` is set to `DEMO`.
 
 ---
 
@@ -157,8 +159,10 @@ Deploy to Chromecast / Android TV (enable **Developer options → Wireless debug
 
 ### Remote Controls
 - **◀ / ▶:** Cycle visualizer presets (`1–37`)
-- **▲ / ▼:** Adjust visualizer sensitivity gain (`0.4x – 4.0x`)
-- **OK / Center / Menu:** Open 17-row Settings Drawer (Visualizers, dynamic Sub-Presets for WMP Suite/AVS/MilkDrop, Color Palettes, Foreground Overlays, Render Quality `540p`/`720p HWC`/`900p`/`1080p`, A/V Sync Offset, DSP Tuning, LED Mode/Pattern/Brightness/Count, Pi Wi-Fi, BT Wizard, **Music Assistant Sendspin Toggle & Pairing Token**, Input Mode `AUTO`/`USB`/`UDP`/`SENDSPIN`/`DEMO`, Auto-Cycle, 37-Preset GPU Benchmark)
+- **▲ / ▼:** Adjust active quick setting (**Gain**, **Sub-Preset**, **Palette**, or **Auto-Cycle** — see HUD indicator)
+- **Hold OK (Center):** Cycle what **▲ / ▼** controls (**Gain → Sub-Preset → Palette → Auto-Cycle**), letting you browse all WMP Suite / AVS / MilkDrop sub-presets without opening menus
+- **Hold ▼ (Down):** Open compact **Playback Bar** (`Play/Pause`, `Prev`, `Next`, `Lyrics ON/OFF`, `Input Mode`)
+- **Tap OK / Center / Menu:** Open 18-row Settings Drawer (Visualizers, dynamic Sub-Presets for WMP Suite/AVS/MilkDrop, Color Palettes, Foreground Overlays, Render Quality `540p`/`720p HWC`/`900p`/`1080p`, A/V Sync Offset, DSP Tuning incl. `Melody Orb Sphere` toggle, LED Mode/Pattern/Brightness/Count, Pi Wi-Fi, BT Wizard, Music Assistant Sendspin Toggle & Pairing Token, Music Assistant Lyrics Toggle, Input Mode `AUTO`/`USB`/`UDP`/`SENDSPIN`/`DEMO`, Auto-Cycle, 37-Preset GPU Benchmark)
 - **Play / Pause / Next / Previous:** Control Music Assistant playback when streaming via Sendspin (or toggle preset auto-cycle when idle)
 - **Back:** Hide bridge banner / close menus / show HUD
 
@@ -188,6 +192,7 @@ Custom bridges (e.g., Raspberry Pi Pico 2 W or ESP32-S3) work plug-and-play if t
 1. **GitHub Actions CI & Prebuilt Release APKs:** Automated multi-ABI builds bundling `libprojectM-4.so` and publishing sideload-ready APKs to GitHub Releases.
 2. **One-Line Pi Installer & Prebuilt `.img.xz`:** Single-command `curl | sudo bash` installer and ready-to-flash Raspberry Pi Imager images.
 3. **Raspberry Pi Pico 2 W Firmware (`pico-vinyl-bridge/`):** TinyUSB Bulk IN/OUT (`VID 0x1209 / PID 0x5649`) + BTstack A2DP Sink + PIO WS2812B driver (~$7 BOM, ~1s boot, no SD card).
+4. **Audio-Visual Reactivity & Sync Refinement (`VisualizerRenderer.kt` / `AudioAnalyzer.kt`):** Deeper multi-genre tuning across all 37 shaders so kick, snare, bassline groove, and melody phrasing produce tighter, more structured musical structure and less high-frequency visual noise.
 
 ---
 

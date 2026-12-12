@@ -30,3 +30,6 @@
 - **`SendspinDroid` (`chrisuthe/SendspinDroid`):** https://github.com/chrisuthe/SendspinDroid (**MIT License**) — Reference Android TV Sendspin satellite patterns (`AudioTrack` playback-head sync & NSD advertisement).
 - **BouncyCastle (`org.bouncycastle:bcprov-jdk18on`):** https://www.bouncycastle.org/ (**MIT / Bouncy Castle License**) — Low-level X25519, SHA-256, HMAC, and ChaCha20-Poly1305 cryptographic primitives.
 - **Java-WebSocket (`org.java-websocket:Java-WebSocket`):** https://github.com/TooTallNate/Java-WebSocket (**MIT License**) — Lightweight embedded WebSocket server for incoming Music Assistant Sendspin satellite connections.
+
+## 7. Synchronized Lyrics (`LyricsManager.kt`, Optional in Music Assistant Mode)
+- **LRCLIB (`lrclib.net`):** https://lrclib.net (**Public Community API**, keyless, open-source database) — Optional synced LRC lyrics lookup performed exclusively during Music Assistant Sendspin playback when enabled.

@@ -22,7 +22,18 @@ data class SendspinMetadata(
     val album: String = "",
     val durationMs: Long = 0L,
     val progressMs: Long = 0L,
-)
+    val playbackSpeed: Int = 1000,
+    val progressTimestampLocalUs: Long = 0L,
+) {
+    fun currentProgressMs(nowLocalUs: Long): Long {
+        if (progressTimestampLocalUs <= 0L || playbackSpeed == 0) {
+            return if (durationMs > 0L) progressMs.coerceIn(0L, durationMs) else progressMs.coerceAtLeast(0L)
+        }
+        val elapsedMs = ((nowLocalUs - progressTimestampLocalUs) / 1000.0) * (playbackSpeed / 1000.0)
+        val raw = (progressMs + elapsedMs).toLong().coerceAtLeast(0L)
+        return if (durationMs > 0L) raw.coerceAtMost(durationMs) else raw
+    }
+}
 
 data class SendspinStatus(
     val listening: Boolean = false,
@@ -629,12 +640,22 @@ class SendspinSatellite(
                 val md = payload.optJSONObject("metadata")
                 if (md != null) {
                     val prog = md.optJSONObject("progress")
+                    val serverTs = if (md.has("timestamp") && !md.isNull("timestamp")) md.optLong("timestamp", 0L) else 0L
+                    val tsLocalUs = if (serverTs != 0L && sess.timeFilter.snapshot.count > 0) {
+                        sess.timeFilter.serverToClientUs(serverTs)
+                    } else {
+                        clockUs()
+                    }
+                    val defaultSpeed = if (sess.groupState == "playing") 1000 else 0
+                    val speed = prog?.optInt("playback_speed", defaultSpeed) ?: defaultSpeed
                     val nextMeta = SendspinMetadata(
                         title = md.optString("title", ""),
                         artist = md.optString("artist", ""),
                         album = md.optString("album", ""),
                         durationMs = prog?.optLong("track_duration", 0L) ?: 0L,
                         progressMs = prog?.optLong("track_progress", 0L) ?: 0L,
+                        playbackSpeed = speed,
+                        progressTimestampLocalUs = tsLocalUs,
                     )
                     lastMeta = nextMeta
                     listener?.onMetadataChanged(nextMeta)
