@@ -221,4 +221,63 @@ class AudioAnalyzerReactivityTest {
         val hasDownbeat = trace.any { it.first >= 5.0 && it.second.downbeat > 0.7f }
         assertTrue("Expected downbeat trigger on pop beat clock", hasDownbeat)
     }
+
+    @Test
+    fun hihatPercussiveRecall() {
+        val durSec = 8.0
+        val n = (durSec * sr).toInt()
+        val l = DoubleArray(n)
+        val r = DoubleArray(n)
+        val hats = ArrayList<Double>()
+        val rng = Random(99)
+        var prevN = 0.0
+        // First 3.0s: steady broadband guitar/cymbal wash only (should NOT saturate hihat)
+        // 3.5s..7.5s: crisp 8th-note closed hi-hats (high-passed >6 kHz bursts) over bass pulse
+        for (i in 0 until n) {
+            val t = i.toDouble() / sr
+            val wash = (rng.nextDouble() * 2.0 - 1.0) * 0.03
+            val hpWash = wash - prevN
+            prevN = wash
+            val pad = 0.20 * sin(2.0 * PI * 110.0 * t) + 0.12 * sin(2.0 * PI * 330.0 * t)
+            l[i] = pad + hpWash
+            r[i] = pad - hpWash * 0.8
+        }
+        var tHat = 3.5
+        val rngHat = Random(123)
+        var prevH = 0.0
+        var prevH2 = 0.0
+        while (tHat < 7.5) {
+            hats.add(tHat)
+            val i0 = (tHat * sr).toInt()
+            val m = min((0.045 * sr).toInt(), n - i0)
+            for (k in 0 until m) {
+                val tt = k.toDouble() / sr
+                val wn = rngHat.nextDouble() * 2.0 - 1.0
+                val hp1 = wn - prevH
+                val hp2 = hp1 - prevH2
+                prevH = wn
+                prevH2 = hp1
+                val hv = 0.22 * exp(-tt * 75.0) * hp2
+                l[i0 + k] += hv * 1.05
+                r[i0 + k] += hv * 0.85
+            }
+            tHat += 0.25
+        }
+        val pcm = ShortArray(n * 2)
+        for (i in 0 until n) {
+            pcm[i * 2] = (l[i] * 32767.0).toInt().coerceIn(-32767, 32767).toShort()
+            pcm[i * 2 + 1] = (r[i] * 32767.0).toInt().coerceIn(-32767, 32767).toShort()
+        }
+        val track = SynthTrack(pcm, emptyList(), emptyList(), emptyList(), 120.0)
+        val trace = runAnalyzer(track, 1.8f)
+
+        val washMean = trace.filter { it.first in 0.8..3.0 }.map { it.second.hihat }.average()
+        assertTrue("Steady wash saturated hihat too much: $washMean", washMean < 0.30)
+
+        val hits = hats.count { ht ->
+            trace.any { (t, m) -> t in (ht - 0.04)..(ht + 0.08) && m.hihat > 0.25f }
+        }
+        val recall = hits.toDouble() / hats.size
+        assertTrue("Expected Hi-Hat recall >= 0.75, got $recall ($hits/${hats.size})", recall >= 0.75)
+    }
 }

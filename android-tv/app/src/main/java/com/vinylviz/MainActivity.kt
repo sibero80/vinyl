@@ -189,7 +189,12 @@ class MainActivity : Activity() {
         engine.onPcmBlock = { pcm, frames ->
             val cur = renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)
             if (cur == VisualizerRenderer.PROJECTM_PRESET_INDEX) {
-                projectM.feedPcm(pcm, frames)
+                val a = engine.analyzer
+                projectM.feedSculptedPcm(
+                    pcm, frames,
+                    a.lastKick, a.lastSnare, a.lastDownbeat,
+                    a.lastVocalLevel, a.lastVocalOnset, a.onsetSensitivity,
+                )
             } else if (cur == VisualizerRenderer.AVS_PRESET_INDEX) {
                 avs.feedPcm(pcm, frames)
             }
@@ -222,7 +227,7 @@ class MainActivity : Activity() {
             identityStore = sendspinIdentity,
             clientName = "VinylViz TV",
             port = 8928,
-            softwareVersion = "4.3.0",
+            softwareVersion = "4.5.0",
             log = { msg -> android.util.Log.i("VinylViz", "[Sendspin] $msg") },
         )
         sendspinAdvertiser = SendspinAdvertiser(applicationContext) { ok, msg ->

@@ -299,7 +299,7 @@ static int valid_mac(const char *mac) {
 }
 
 static void send_usb_rsp(const char *json) {
-    uint8_t pkt[1920];
+    uint8_t pkt[3600];
     size_t jlen = strlen(json);
     if (jlen > sizeof(pkt) - 4) jlen = sizeof(pkt) - 4;
     memcpy(pkt, "RSP1", 4);
@@ -418,12 +418,26 @@ static void send_status_rsp(void) {
     send_usb_rsp(json);
 }
 
+static int is_bt_device_connected(const char *mac) {
+    char conn_chk[512] = "";
+    FILE *fp = popen("bluetoothctl devices Connected 2>/dev/null", "r");
+    if (!fp) return 0;
+    size_t r = fread(conn_chk, 1, sizeof(conn_chk) - 1, fp);
+    conn_chk[r] = '\0';
+    pclose(fp);
+    return (mac && mac[0]) ? (strstr(conn_chk, mac) != NULL) : (strstr(conn_chk, "Device ") != NULL);
+}
+
 static volatile int g_bt_scan_busy = 0;
 
 static void *bt_scan_worker(void *arg) {
     (void)arg;
     send_usb_rsp("{\"type\":\"scan\",\"scanning\":true,\"devices\":[]}");
     (void)system("bluetoothctl power on >/dev/null 2>&1");
+    (void)system("bluetoothctl pairable on >/dev/null 2>&1");
+    if (!is_bt_device_connected("")) {
+        (void)system("bluetoothctl discoverable on >/dev/null 2>&1");
+    }
     (void)system("bluetoothctl --timeout 6 scan on >/dev/null 2>&1");
 
     char paired_buf[2048] = "";
@@ -441,7 +455,7 @@ static void *bt_scan_worker(void *arg) {
         pclose(fp);
     }
 
-    char json[1800];
+    char json[3400];
     size_t pos = (size_t)snprintf(json, sizeof(json), "{\"type\":\"scan\",\"scanning\":false,\"devices\":[");
     int first = 1;
     fp = popen("bluetoothctl devices 2>/dev/null", "r");
@@ -482,16 +496,6 @@ static void *bt_scan_worker(void *arg) {
     send_usb_rsp(json);
     g_bt_scan_busy = 0;
     return NULL;
-}
-
-static int is_bt_device_connected(const char *mac) {
-    char conn_chk[512] = "";
-    FILE *fp = popen("bluetoothctl devices Connected 2>/dev/null", "r");
-    if (!fp) return 0;
-    size_t r = fread(conn_chk, 1, sizeof(conn_chk) - 1, fp);
-    conn_chk[r] = '\0';
-    pclose(fp);
-    return (strstr(conn_chk, mac) != NULL);
 }
 
 static void *bt_pair_worker(void *arg) {

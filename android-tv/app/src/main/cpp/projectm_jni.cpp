@@ -4,6 +4,8 @@
 #include <dlfcn.h>
 #include <android/log.h>
 #include <atomic>
+#include <algorithm>
+#include <cmath>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -25,6 +27,9 @@ struct PMHolder {
     std::mutex mu;
     std::atomic<bool> presetFailed{false};
     bool touchActive = false;
+    std::vector<float> sculptBuf;
+    float lpL = 0.0f;
+    float lpR = 0.0f;
 };
 
 static void on_preset_switch_failed(const char* preset_filename, const char* message, void* user_data) {
@@ -61,13 +66,13 @@ Java_com_vinylviz_ProjectMBridge_nativeCreate(JNIEnv* /*env*/, jobject /*thiz*/,
     }
     projectm_set_window_size(h, static_cast<size_t>(width), static_cast<size_t>(height));
     projectm_set_fps(h, 60);
-    projectm_set_mesh_size(h, 24, 18);
+    projectm_set_mesh_size(h, 32, 24);
     projectm_set_aspect_correction(h, true);
     projectm_set_preset_locked(h, true);
     projectm_set_soft_cut_duration(h, 1.0);
     projectm_set_hard_cut_duration(h, 15.0);
-    projectm_set_hard_cut_sensitivity(h, 1.8f);
-    projectm_set_beat_sensitivity(h, 1.2f);
+    projectm_set_hard_cut_sensitivity(h, 1.4f);
+    projectm_set_beat_sensitivity(h, 1.85f);
     projectm_set_preset_start_clean(h, false);
     LOGI("projectM v4 created (%dx%d)", width, height);
 
@@ -117,12 +122,96 @@ Java_com_vinylviz_ProjectMBridge_nativeAddPcm16(JNIEnv* env, jobject /*thiz*/, j
 }
 
 JNIEXPORT void JNICALL
-Java_com_vinylviz_ProjectMBridge_nativeRenderFrame(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr, jint fboId) {
+Java_com_vinylviz_ProjectMBridge_nativeAddSculptedPcm16(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong ptr,
+    jshortArray pcm,
+    jint frames,
+    jfloat kick,
+    jfloat snare,
+    jfloat downbeat,
+    jfloat vocalLevel,
+    jfloat vocalOnset,
+    jfloat onsetSens
+) {
+#if HAVE_PROJECTM
+    if (!ptr || !pcm || frames <= 0) return;
+    auto* holder = reinterpret_cast<PMHolder*>(ptr);
+    jsize len = env->GetArrayLength(pcm);
+    if (len < frames * 2) return;
+    jshort* data = env->GetShortArrayElements(pcm, nullptr);
+    if (!data) return;
+    {
+        std::lock_guard<std::mutex> lock(holder->mu);
+        if (holder->handle) {
+            const size_t nFloats = static_cast<size_t>(frames) * 2u;
+            if (holder->sculptBuf.size() < nFloats) {
+                holder->sculptBuf.resize(nFloats);
+            }
+            const float invScale = 1.0f / 32768.0f;
+            const float sensClamp = std::clamp(onsetSens, 0.4f, 2.0f);
+            const float sensScale = 0.55f + 0.45f * sensClamp;
+            const float punch = kick * 1.10f + snare * 0.68f + downbeat * 0.42f + vocalOnset * 0.30f;
+            const float gain = std::clamp(0.62f + punch * sensScale, 0.50f, 2.65f);
+            const float vBoost = (vocalLevel > 0.22f)
+                ? std::clamp((vocalLevel - 0.22f) / 0.78f, 0.0f, 1.0f)
+                : 0.0f;
+            const float midGain = 1.0f + vBoost * 0.48f;
+            const float sideGain = 1.0f - vBoost * 0.22f;
+            const float subGain = kick * 0.55f;
+            const float lpAlpha = 0.018f;
+            float lpL = holder->lpL;
+            float lpR = holder->lpR;
+            float* out = holder->sculptBuf.data();
+            for (jint i = 0; i < frames; ++i) {
+                float l = static_cast<float>(data[i * 2]) * invScale;
+                float r = static_cast<float>(data[i * 2 + 1]) * invScale;
+                lpL += lpAlpha * (l - lpL);
+                lpR += lpAlpha * (r - lpR);
+                if (vBoost > 0.0f) {
+                    const float mid = 0.5f * (l + r) * midGain;
+                    const float side = 0.5f * (l - r) * sideGain;
+                    l = mid + side;
+                    r = mid - side;
+                }
+                l += lpL * subGain;
+                r += lpR * subGain;
+                const float sl = l * gain;
+                const float sr = r * gain;
+                out[i * 2] = std::clamp(sl / (1.0f + 0.25f * fabsf(sl)), -1.0f, 1.0f);
+                out[i * 2 + 1] = std::clamp(sr / (1.0f + 0.25f * fabsf(sr)), -1.0f, 1.0f);
+            }
+            holder->lpL = lpL;
+            holder->lpR = lpR;
+            projectm_pcm_add_float(
+                holder->handle,
+                out,
+                static_cast<unsigned int>(frames),
+                PROJECTM_STEREO
+            );
+        }
+    }
+    env->ReleaseShortArrayElements(pcm, data, JNI_ABORT);
+#else
+    (void)env; (void)ptr; (void)pcm; (void)frames;
+    (void)kick; (void)snare; (void)downbeat;
+    (void)vocalLevel; (void)vocalOnset; (void)onsetSens;
+#endif
+}
+
+JNIEXPORT void JNICALL
+Java_com_vinylviz_ProjectMBridge_nativeRenderFrame(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr, jint fboId, jdouble frameTimeSec
+) {
 #if HAVE_PROJECTM
     if (!ptr) return;
     auto* holder = reinterpret_cast<PMHolder*>(ptr);
     std::lock_guard<std::mutex> lock(holder->mu);
     if (holder->handle) {
+        if (frameTimeSec >= 0.0) {
+            projectm_set_frame_time(holder->handle, static_cast<double>(frameTimeSec));
+        }
         if (fboId > 0) {
             projectm_opengl_render_frame_fbo(holder->handle, static_cast<uint32_t>(fboId));
         } else {
@@ -130,7 +219,7 @@ Java_com_vinylviz_ProjectMBridge_nativeRenderFrame(JNIEnv* /*env*/, jobject /*th
         }
     }
 #else
-    (void)ptr; (void)fboId;
+    (void)ptr; (void)fboId; (void)frameTimeSec;
 #endif
 }
 

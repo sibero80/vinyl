@@ -121,10 +121,10 @@ class ProjectMBridge(context: Context) {
         pendingLoadIdx = presetIndex
     }
 
-    fun stepPreset(dir: Int) {
+    fun stepPreset(dir: Int, smooth: Boolean = true) {
         if (presetFiles.isEmpty()) return
         presetIndex = (presetIndex + dir + presetFiles.size) % presetFiles.size
-        pendingSmooth = true
+        pendingSmooth = smooth
         pendingLoadIdx = presetIndex
     }
 
@@ -159,11 +159,31 @@ class ProjectMBridge(context: Context) {
         if (ptr != 0L) nativeAddPcm16(ptr, pcm, frames)
     }
 
+    fun feedSculptedPcm(
+        pcm: ShortArray,
+        frames: Int,
+        kick: Float,
+        snare: Float,
+        downbeat: Float,
+        vocalLevel: Float,
+        vocalOnset: Float,
+        onsetSens: Float,
+    ) {
+        val ptr = nativePtr
+        if (ptr != 0L) {
+            nativeAddSculptedPcm16(
+                ptr, pcm, frames,
+                kick, snare, downbeat,
+                vocalLevel, vocalOnset, onsetSens
+            )
+        }
+    }
+
     fun syncParams(fps: Int, onsetSensitivity: Float, hardCutEnabled: Boolean) {
         val ptr = nativePtr
         if (ptr == 0L) return
         val clampedFps = fps.coerceIn(24, 120)
-        val sens = (1.15f * onsetSensitivity).coerceIn(0.4f, 2.8f)
+        val sens = (1.85f * onsetSensitivity).coerceIn(1.2f, 2.8f)
         if (kotlin.math.abs(clampedFps - lastSyncFps) >= 3 ||
             kotlin.math.abs(sens - lastSyncSens) >= 0.05f ||
             hardCutEnabled != lastSyncHardCut
@@ -175,9 +195,19 @@ class ProjectMBridge(context: Context) {
         }
     }
 
-    fun updateMelodyTouch(melodyPan: Float, melodyPitch: Float, melodyOnset: Float, melodyStrength: Float) {
+    fun updateMelodyTouch(
+        enabled: Boolean,
+        melodyPan: Float,
+        melodyPitch: Float,
+        melodyOnset: Float,
+        melodyStrength: Float,
+    ) {
         val ptr = nativePtr
         if (ptr == 0L) return
+        if (!enabled) {
+            nativeTouchMelody(ptr, 0.5f, 0.5f, false, false)
+            return
+        }
         val active = melodyStrength > 0.35f
         val onset = melodyOnset > 0.55f
         val x = (melodyPan * 0.42f + 0.5f).coerceIn(0.08f, 0.92f)
@@ -185,7 +215,7 @@ class ProjectMBridge(context: Context) {
         nativeTouchMelody(ptr, x, y, onset, active)
     }
 
-    fun renderFrame(fboId: Int, width: Int, height: Int) {
+    fun renderFrame(fboId: Int, width: Int, height: Int, frameTimeSec: Double = -1.0) {
         if (!nativeLoaded) return
         if (nativePtr == 0L) initOnGlThread(width, height)
         val ptr = nativePtr
@@ -200,7 +230,7 @@ class ProjectMBridge(context: Context) {
             pendingLoadIdx = -1
             nativeLoadPreset(ptr, presetFiles[loadIdx].absolutePath, pendingSmooth)
         }
-        nativeRenderFrame(ptr, fboId)
+        nativeRenderFrame(ptr, fboId, frameTimeSec)
         if (nativePollPresetFailed(ptr) && presetFiles.size > 1) {
             failedIndices.add(presetIndex.mod(presetFiles.size))
             skippedFailedCount++
@@ -226,7 +256,18 @@ class ProjectMBridge(context: Context) {
     private external fun nativeCreate(width: Int, height: Int): Long
     private external fun nativeResize(ptr: Long, width: Int, height: Int)
     private external fun nativeAddPcm16(ptr: Long, pcm: ShortArray, frames: Int)
-    private external fun nativeRenderFrame(ptr: Long, fboId: Int)
+    private external fun nativeAddSculptedPcm16(
+        ptr: Long,
+        pcm: ShortArray,
+        frames: Int,
+        kick: Float,
+        snare: Float,
+        downbeat: Float,
+        vocalLevel: Float,
+        vocalOnset: Float,
+        onsetSens: Float,
+    )
+    private external fun nativeRenderFrame(ptr: Long, fboId: Int, frameTimeSec: Double)
     private external fun nativeSetTexturePaths(ptr: Long, dirs: Array<String>)
     private external fun nativePollPresetFailed(ptr: Long): Boolean
     private external fun nativeSetParams(ptr: Long, fps: Int, beatSens: Float, hardCut: Boolean)

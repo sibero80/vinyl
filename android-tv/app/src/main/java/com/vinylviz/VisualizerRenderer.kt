@@ -234,6 +234,7 @@ class VisualizerRenderer(
     private var startNs = System.nanoTime()
     private var prevFrameNs = System.nanoTime()
     private var audioTimeSec = 0.0
+    private var pmTimeSec = 0.0
     private var lastLedSendMs = 0L
     private var lastCycleMs = System.currentTimeMillis()
 
@@ -351,6 +352,8 @@ class VisualizerRenderer(
     private var compBlitUMix = 0
     private var compBlitUDim = 0
     private var compBlitUTint = 0
+    private var compBlitUZoom = -1
+    private var compBlitULift = -1
 
     private var lineProg = 0
     private var lineAPos = 0
@@ -552,6 +555,8 @@ class VisualizerRenderer(
         compBlitUMix = GLES30.glGetUniformLocation(composeProg, "uMix")
         compBlitUDim = GLES30.glGetUniformLocation(composeProg, "uDim")
         compBlitUTint = GLES30.glGetUniformLocation(composeProg, "uTint")
+        compBlitUZoom = GLES30.glGetUniformLocation(composeProg, "uZoom")
+        compBlitULift = GLES30.glGetUniformLocation(composeProg, "uLift")
 
         lineProg = linkProgram(VS_LINE, FS_LINE)
         lineAPos = GLES30.glGetAttribLocation(lineProg, "aPos")
@@ -924,6 +929,9 @@ class VisualizerRenderer(
                 else -> elapsedMs > 20_000L
             }
             if (shouldAdvance) {
+                val hardDrop = (autoCycleMode == 1 || autoCycleMode == 3) &&
+                    ((metrics.downbeat > 0.45f && metrics.kick > 0.45f) ||
+                        (metrics.kick > 0.72f && metrics.hype > 0.55f))
                 if (autoCycleMode == 3 && favoritePresets.isNotEmpty()) {
                     val sorted = favoritePresets.filter { it in PRESET_NAMES.indices }.sorted()
                     if (sorted.isNotEmpty()) {
@@ -931,7 +939,7 @@ class VisualizerRenderer(
                         when (nextFav) {
                             WMP_SUITE_PRESET_INDEX -> stepWmpSubPreset(1)
                             AVS_PRESET_INDEX -> if (avs != null && avs.presetCount > 1) avs.stepPreset(1)
-                            PROJECTM_PRESET_INDEX -> if (projectM != null && projectM.presetCount > 1) projectM.stepPreset(1)
+                            PROJECTM_PRESET_INDEX -> if (projectM != null && projectM.presetCount > 1) projectM.stepPreset(1, smooth = !hardDrop)
                         }
                         presetIndex = nextFav
                         lastCyclePreset = nextFav
@@ -945,7 +953,7 @@ class VisualizerRenderer(
                         when (curNorm) {
                             WMP_SUITE_PRESET_INDEX -> stepWmpSubPreset(1)
                             AVS_PRESET_INDEX -> avs?.stepPreset(1)
-                            PROJECTM_PRESET_INDEX -> projectM?.stepPreset(1)
+                            PROJECTM_PRESET_INDEX -> projectM?.stepPreset(1, smooth = !hardDrop)
                         }
                         subCycleCount++
                     } else {
@@ -954,7 +962,7 @@ class VisualizerRenderer(
                         when (nextIdx) {
                             WMP_SUITE_PRESET_INDEX -> stepWmpSubPreset(1)
                             AVS_PRESET_INDEX -> if (avs != null && avs.presetCount > 1) avs.stepPreset(1)
-                            PROJECTM_PRESET_INDEX -> if (projectM != null && projectM.presetCount > 1) projectM.stepPreset(1)
+                            PROJECTM_PRESET_INDEX -> if (projectM != null && projectM.presetCount > 1) projectM.stepPreset(1, smooth = !hardDrop)
                         }
                         presetIndex = nextIdx
                         lastCyclePreset = nextIdx
@@ -1101,32 +1109,44 @@ class VisualizerRenderer(
         }
 
         if (activePreset == PROJECTM_PRESET_INDEX && projectM != null && ProjectMBridge.nativeLoaded) {
+            val pmSpeed = if (timeScale <= 0.001f) 1.0 else (
+                0.55 + timeScale * (
+                    metrics.kick * 1.15 + metrics.snare * 0.65 +
+                        metrics.downbeat * 0.50 + metrics.vocalLevel * 0.30 +
+                        metrics.hype * 0.25
+                    )
+                ).coerceIn(0.45, 2.35) * (1.0 - 0.55 * metrics.idleLevel)
+            pmTimeSec += dtSec.toDouble() * pmSpeed
+
             projectM.syncParams(
                 currentFps.toInt().coerceAtLeast(30),
                 engine.analyzer.onsetSensitivity,
                 autoCycleMode == 1 || autoCycleMode == 3
             )
             projectM.updateMelodyTouch(
+                melodyOrbEnabled,
                 metrics.melodyPan,
                 metrics.melodyPitch,
                 maxOf(metrics.melodyOnset, metrics.vocalOnset),
                 maxOf(metrics.melodyStrength, metrics.vocalLevel),
             )
+            val pmZoom = if (isBenchmarking) 1f else (1f + metrics.kick * 0.016f + metrics.downbeat * 0.008f).coerceIn(1f, 1.028f)
+            val pmLift = if (isBenchmarking) 0f else (metrics.vocalLevel * 0.07f + metrics.kick * 0.04f).coerceIn(0f, 0.12f)
             val needProbe = tracePendingFile != null || isTracing || overlayMode == 5
-            val needCompose = smoothMix > 0.001f || ambientDim < 0.998f || (timbreColorEnabled && !isBenchmarking)
+            val needCompose = smoothMix > 0.001f || ambientDim < 0.998f || (timbreColorEnabled && !isBenchmarking) || pmZoom > 1.0005f || pmLift > 0.001f
             if (screenW <= PM_FBO_W && !needCompose && overlayMode == 0 && !needProbe && !needAmbilight) {
                 // Direct-to-FBO-0 at 540p
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                 GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateDefaultColor, 0)
                 GLES30.glViewport(0, 0, screenW, screenH)
-                projectM.renderFrame(0, screenW, screenH)
+                projectM.renderFrame(0, screenW, screenH, pmTimeSec)
                 GLES30.glBindVertexArray(0)
                 GLES30.glDisable(GLES30.GL_BLEND)
                 GLES30.glDisable(GLES30.GL_DEPTH_TEST)
                 GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
             } else {
                 // Render into adaptive 1024x576 FBO and hardware-upscale to screen
-                projectM.renderFrame(pmFbo, PM_FBO_W, PM_FBO_H)
+                projectM.renderFrame(pmFbo, PM_FBO_W, PM_FBO_H, pmTimeSec)
                 GLES30.glBindVertexArray(0)
                 GLES30.glDisable(GLES30.GL_BLEND)
                 GLES30.glDisable(GLES30.GL_DEPTH_TEST)
@@ -1138,7 +1158,7 @@ class VisualizerRenderer(
                         tickReactivityTrace(frameNs, dtSec, activePreset, metrics)
                     }
                 }
-                blitFboToScreen(pmFbo, pmTex, PM_FBO_W, PM_FBO_H, smoothMix, ambientDim, tintR, tintG, tintB)
+                blitFboToScreen(pmFbo, pmTex, PM_FBO_W, PM_FBO_H, smoothMix, ambientDim, tintR, tintG, tintB, pmZoom, pmLift)
                 if (overlayMode in 1..5 && !isBenchmarking) {
                     drawForegroundOverlay(overlayMode, pal, metrics, snap.bands64, texBytes, ambientDim)
                 }
@@ -2314,10 +2334,13 @@ class VisualizerRenderer(
         tintR: Float = 1f,
         tintG: Float = 1f,
         tintB: Float = 1f,
+        zoom: Float = 1f,
+        lift: Float = 0f,
     ) {
-        val needCompose = smoothMix > 0.001f || ambientDim < 0.998f || (timbreColorEnabled && !isBenchmarking)
+        val needCompose = smoothMix > 0.001f || ambientDim < 0.998f ||
+            (timbreColorEnabled && !isBenchmarking) || zoom > 1.0005f || lift > 0.001f
         if (needCompose) {
-            drawComposeBlitTex(srcTex, smoothMix, ambientDim, tintR, tintG, tintB)
+            drawComposeBlitTex(srcTex, smoothMix, ambientDim, tintR, tintG, tintB, zoom, lift)
             return
         }
         if (useGlBlit) {
@@ -2357,6 +2380,8 @@ class VisualizerRenderer(
         tintR: Float,
         tintG: Float,
         tintB: Float,
+        zoom: Float = 1f,
+        lift: Float = 0f,
     ) {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateDefaultColor, 0)
@@ -2371,6 +2396,8 @@ class VisualizerRenderer(
         GLES30.glUniform1f(compBlitUMix, mixOld)
         GLES30.glUniform1f(compBlitUDim, ambientDim)
         GLES30.glUniform3f(compBlitUTint, tintR, tintG, tintB)
+        if (compBlitUZoom >= 0) GLES30.glUniform1f(compBlitUZoom, zoom)
+        if (compBlitULift >= 0) GLES30.glUniform1f(compBlitULift, lift)
         drawQuad(compBlitAPos)
     }
 
@@ -2541,14 +2568,17 @@ uniform sampler2D uOldTex;
 uniform float uMix;
 uniform float uDim;
 uniform vec3 uTint;
+uniform float uZoom;
+uniform float uLift;
 out vec4 fragColor;
 void main() {
-    vec3 col = texture(uTex, vUv).rgb;
+    vec2 uv = (vUv - 0.5) / max(uZoom, 1.0) + 0.5;
+    vec3 col = texture(uTex, uv).rgb;
     if (uMix > 0.001) {
         vec3 oldCol = texture(uOldTex, vUv).rgb;
         col = mix(col, oldCol, uMix);
     }
-    fragColor = vec4(col * uTint * uDim, 1.0);
+    fragColor = vec4(col * (uTint * (1.0 + uLift)) * uDim, 1.0);
 }
 """
 

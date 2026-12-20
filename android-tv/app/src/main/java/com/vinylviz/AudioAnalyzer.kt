@@ -196,6 +196,19 @@ class AudioAnalyzer {
     private var curHihat = 0f
     private val lock = Any()
 
+    @Volatile var lastKick = 0f
+        private set
+    @Volatile var lastSnare = 0f
+        private set
+    @Volatile var lastDownbeat = 0f
+        private set
+    @Volatile var lastVocalLevel = 0f
+        private set
+    @Volatile var lastVocalOnset = 0f
+        private set
+    @Volatile var lastHype = 0f
+        private set
+
     private val dspRunning = AtomicBoolean(false)
     private var dspThread: Thread? = null
     private val dspWakeLock = Object()
@@ -864,10 +877,10 @@ class AudioAnalyzer {
         prev2SnareFlux = prevSnareFlux
         prevSnareFlux = snareFlux
 
-        val hRatio = hihatFlux / (avgHihatFlux + 0.004f)
-        val hGate = (1.50f / sens).coerceIn(1.10f, 2.8f)
-        val hHit = if (hRatio > hGate && hihatFlux > 0.005f / sens) {
-            ((hRatio - hGate) * 0.48f * sens).coerceIn(0f, 1f)
+        val hRatio = hihatFlux / (avgHihatFlux + 0.0012f)
+        val hGate = (1.45f / sens).coerceIn(1.10f, 2.6f)
+        val hHit = if (hRatio > hGate && hihatFlux > 0.0012f / sens) {
+            ((hRatio - hGate) * 0.55f * sens).coerceIn(0f, 1f)
         } else 0f
 
         curKick = max(curKick * exp(-dtSec * 11.0f), kHit).let { if (it < 0.02f) 0f else it }
@@ -1004,6 +1017,13 @@ class AudioAnalyzer {
             smoothMelPitch, smoothMelStrength, curMelOnset, smoothMelPan, curDownbeat,
             smoothVocalLevel, curVocalOnset,
         )
+        lastKick = curKick
+        lastSnare = curSnare
+        lastDownbeat = curDownbeat
+        lastVocalLevel = smoothVocalLevel
+        lastVocalOnset = curVocalOnset
+        lastHype = smoothHype
+
         target.metrics = fm
         publishedIdx = nextIdx
         return fm

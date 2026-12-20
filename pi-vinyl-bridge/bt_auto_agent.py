@@ -59,6 +59,7 @@ def has_connected_device():
 
 def set_advertising_for_connection_state():
     subprocess.run(["bluetoothctl", "power", "on"], check=False)
+    subprocess.run(["bluetoothctl", "system-alias", "VinylBridge"], check=False)
     if has_connected_device():
         subprocess.run(["bluetoothctl", "discoverable", "off"], check=False)
     else:

@@ -304,6 +304,61 @@ aud = root / "avs" / "vis_avs" / "audio.cpp"
 audtxt = aud.read_text()
 if '    printf("set: %ld\\n", end_time_samples);' in audtxt:
     aud.write_text(audtxt.replace('    printf("set: %ld\\n", end_time_samples);', '    // printf("set: %ld\\n", end_time_samples);'))
+
+inst = root / "avs" / "vis_avs" / "instance.h"
+itxt = inst.read_text()
+if "global_ram = nullptr;" not in itxt:
+    itxt = (
+        itxt.replace("        void* global_ram;", "        void* global_ram = nullptr;")
+            .replace("        char visdata[2][2][AUDIO_BUFFER_LEN];", "        char visdata[2][2][AUDIO_BUFFER_LEN] = {};")
+            .replace("        bool log_errors;", "        bool log_errors = false;")
+            .replace(
+                "        const char* (*pre_compile_hook)(void* ctx, char* code, void* avs_instance);",
+                "        const char* (*pre_compile_hook)(void* ctx, char* code, void* avs_instance) = nullptr;"
+            )
+            .replace(
+                "        void (*post_compile_hook)(void* avs_instance);",
+                "        void (*post_compile_hook)(void* avs_instance) = nullptr;"
+            )
+            .replace("    bool key_states[256];", "    bool key_states[256] = {};")
+            .replace("    bool mouse_button_states[8];", "    bool mouse_button_states[8] = {};")
+    )
+    inst.write_text(itxt)
+
+mov = root / "avs" / "vis_avs" / "e_movement.cpp"
+mtxt = mov.read_text()
+if "src = (uint32_t*)framebuffer + skip_pix;" not in mtxt:
+    mtxt = mtxt.replace(
+        "        if (this->config.blend_mode == BLEND_SIMPLE_5050) {\n            src += skip_pix;\n            dest += skip_pix;",
+        "        if (this->config.blend_mode == BLEND_SIMPLE_5050) {\n            src = (uint32_t*)framebuffer + skip_pix;\n            dest = (uint32_t*)fbout + skip_pix;",
+    ).replace(
+        "blend_bilinear_2x2(&src[offs],",
+        "blend_bilinear_2x2((uint32_t*)framebuffer + offs,",
+    )
+    mov.write_text(mtxt)
+
+ss = root / "avs" / "vis_avs" / "e_superscope.cpp"
+stxt = ss.read_text()
+if "int idx0 = (int)audio_index;" not in stxt:
+    stxt = stxt.replace(
+        "            double audio_lerp = audio_index - (int)audio_index;\n"
+        "            double audio_value =\n"
+        "                (audio_data[(int)audio_index] ^ sign_invert) * (1.0f - audio_lerp)\n"
+        "                + (audio_data[(int)audio_index + 1] ^ sign_invert) * (audio_lerp);\n"
+        "            *this->vars.v = audio_value / 128.0 - 1.0;\n"
+        "            *this->vars.i = (double)i / (double)(num_lines - 1);",
+        "            int idx0 = (int)audio_index;\n"
+        "            if (idx0 < 0) idx0 = 0;\n"
+        "            if (idx0 > 575) idx0 = 575;\n"
+        "            int idx1 = (idx0 < 575) ? (idx0 + 1) : 575;\n"
+        "            double audio_lerp = audio_index - idx0;\n"
+        "            double audio_value =\n"
+        "                (audio_data[idx0] ^ sign_invert) * (1.0f - audio_lerp)\n"
+        "                + (audio_data[idx1] ^ sign_invert) * (audio_lerp);\n"
+        "            *this->vars.v = audio_value / 128.0 - 1.0;\n"
+        "            *this->vars.i = num_lines > 1 ? (double)i / (double)(num_lines - 1) : 0.0;",
+    )
+    ss.write_text(stxt)
 PY
 
 # 4. Generate standalone CMakeLists.txt for building libavs (Android ARM/x86) + host test
@@ -388,8 +443,6 @@ target_compile_definitions(avs PRIVATE
     NO_PIPEWIRE
     WFMO
     _USE_MATH_DEFINES
-    SIMD_MODE_X86_SSE
-    SIMDE_ENABLE_NATIVE_ALIASES
 )
 
 if(ANDROID)
@@ -401,6 +454,10 @@ if(ANDROID)
     )
     target_link_libraries(avs PRIVATE log dl)
 else()
+    target_compile_definitions(avs PRIVATE
+        SIMD_MODE_X86_SSE
+        SIMDE_ENABLE_NATIVE_ALIASES
+    )
     target_compile_options(avs PRIVATE
         -O2
         -fsigned-char

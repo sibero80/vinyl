@@ -2,6 +2,20 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [4.5.0] - 2026-12-20
+### Fixed & Improved
+- **Winamp AVS Native Memory Safety & 32-Bit ARM Stability (`scripts/build-libavs-android.sh`):**
+  - Fixed `SIGBUS (BUS_ADRALN)` on 32-bit `armeabi-v7a` Android devices (Chromecast) caused by SIMDe NEON 64-bit aligned pixel loads in `blend_bilinear_2x2` (Android builds now use alignment-safe portable C paths).
+  - Zero-initialized `AVS_Instance::EelState` and input arrays in `instance.h` so `pre_compile_hook` never executes uninitialized heap memory during `NSEEL_code_compile_ex`.
+  - Fixed upstream `e_movement.cpp` pointer-reset OOB read (`src = (uint32_t*)framebuffer + skip_pix`) and `e_superscope.cpp` `audio_data[576]` 1-byte stack read overflow; verified 0 errors across all 20 bundled `.avs` presets under AddressSanitizer and live on Chromecast.
+- **MilkDrop Native (`libprojectM-4`) Reactivity Engine (`projectm_jni.cpp`, `ProjectMBridge.kt`, `VisualizerRenderer.kt`, `MainActivity.kt`):**
+  - Added **stem-sculpted visualizer PCM feed** (`projectm_pcm_add_float`) expanding Kick/Snare/Downbeat transients, sub-bass energy, and Mid-Side vocal presence toward MilkDrop without modifying clean speaker output.
+  - Added **audio-driven time warping** via `projectm_set_frame_time` (`0.45x` calm verses up to `2.35x` drops/beats), beat-snapped hard preset cuts on strong downbeats, `32×24` mesh upgrade, higher beat sensitivity (`1.85×`), and gated `projectm_touch` blobs behind `Melody Orb Sphere`.
+  - Added subtle GPU kick-zoom and vocal luminance/warmth lift in `FS_COMPOSE`.
+- **Hi-Hat Detection & Pi Bluetooth Pairing Reliability (`AudioAnalyzer.kt`, `pi-vinyl-bridge/`):**
+  - Lowered percussive-residual Hi-Hat flux floor (`0.0012f`) with unit test coverage (`hihatPercussiveRecall`).
+  - Kept `VinylBridge` adapter alias (`VinylBridge`), `pairable on`, and `discoverable on` active during `BT_SCAN` / disconnected idle states and widened scan JSON buffer to `3400` bytes so A2DP source turntables can reliably pair and reconnect.
+
 ## [4.4.0] - 2026-12-12
 ### Improved & Fixed
 - **Unclipped Pre-Gain Mid-Side DSP (`AudioAnalyzer.kt`):** Moved FFT analysis onto raw unclipped PCM before applying user `Gain` trim (`effGain` now scales display spectrum/waveform only), eliminating square-wave harmonic distortion and false stem triggers at high gain settings.
