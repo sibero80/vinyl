@@ -30,8 +30,10 @@
 #include <linux/usb/functionfs.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,9 +65,18 @@ static int  g_wifi_pause_on_usb = 1;
 static int  g_wifi_paused    = 0;
 static char g_capture_cfg[128] = "auto";
 
-/* USB FunctionFS state */
-static pthread_mutex_t g_usb_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Config & Radio worker state */
+static pthread_mutex_t g_conf_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_radio_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_radio_cv = PTHREAD_COND_INITIALIZER;
+static int g_radio_desired_pause = 0;
+static int g_radio_dirty = 0;
+static int g_radio_want_status = 0;
+
+/* USB FunctionFS state (lock order: g_ep1_write_lock -> g_ep2_lock -> g_usb_lock) */
 static pthread_mutex_t g_ep1_write_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_ep2_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_usb_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_ep0_fd = -1;
 static int g_ep1_fd = -1; /* Bulk IN  (device -> host audio/rsp) */
 static int g_ep2_fd = -1; /* Bulk OUT (host -> device LEDs/cmd) */
@@ -83,10 +94,13 @@ static uint8_t  g_led_rgb[MAX_LEDS * 3];
 static uint8_t  g_host_brightness = 255;
 static uint64_t g_last_led_pkt_ms = 0;
 
-/* Audio energy for standalone LED fallback */
-static volatile float    g_audio_energy = 0.0f;
-static volatile uint64_t g_last_audio_ms = 0;
-static volatile int      g_signal_present = 0;
+/* Audio energy for standalone LED fallback (protected by g_audio_state_lock to avoid 64-bit torn reads on ARMv6) */
+static pthread_mutex_t g_audio_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static float    g_audio_energy = 0.0f;
+static uint64_t g_last_audio_ms = 0;
+static int      g_signal_present = 0;
+
+static atomic_int g_status_busy = 0;
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -226,14 +240,56 @@ static int init_functionfs(void) {
     return 0;
 }
 
-static void set_wifi_paused(int pause) {
-    if (pause == g_wifi_paused) return;
-    g_wifi_paused = pause;
-    int rc = system(pause ? "rfkill block wifi 2>/dev/null" : "rfkill unblock wifi 2>/dev/null");
-    (void)rc;
-    fprintf(stderr, "%s\n", pause
-        ? "[radio] Wi-Fi paused for exclusive BT A2DP over USB"
-        : "[radio] Wi-Fi resumed");
+static void dispatch_status_async(void);
+
+static void request_wifi_paused(int pause, int send_status) {
+    pthread_mutex_lock(&g_radio_lock);
+    if (pause != g_radio_desired_pause || g_radio_desired_pause != g_wifi_paused || send_status) {
+        g_radio_desired_pause = pause;
+        g_radio_dirty = 1;
+        if (send_status) g_radio_want_status = 1;
+        pthread_cond_signal(&g_radio_cv);
+    }
+    pthread_mutex_unlock(&g_radio_lock);
+}
+
+static void *radio_worker_thread(void *arg) {
+    (void)arg;
+    while (g_running) {
+        int target = -1;
+        int want_status = 0;
+        pthread_mutex_lock(&g_radio_lock);
+        while (g_running && !g_radio_dirty) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 1;
+            pthread_cond_timedwait(&g_radio_cv, &g_radio_lock, &ts);
+        }
+        if (g_running && g_radio_dirty) {
+            g_radio_dirty = 0;
+            want_status = g_radio_want_status;
+            g_radio_want_status = 0;
+            if (g_radio_desired_pause != g_wifi_paused) {
+                target = g_radio_desired_pause;
+                g_wifi_paused = target;
+            }
+        }
+        pthread_mutex_unlock(&g_radio_lock);
+        if (target >= 0) {
+            int rc = system(target ? "rfkill block wifi 2>/dev/null" : "rfkill unblock wifi 2>/dev/null");
+            (void)rc;
+            fprintf(stderr, "%s\n", target
+                ? "[radio] Wi-Fi paused for exclusive BT A2DP over USB"
+                : "[radio] Wi-Fi resumed");
+            if (want_status) {
+                usleep(180000);
+                dispatch_status_async();
+            }
+        } else if (want_status) {
+            dispatch_status_async();
+        }
+    }
+    return NULL;
 }
 
 static void persist_conf_int(const char *key, int val) {
@@ -241,12 +297,13 @@ static void persist_conf_int(const char *key, int val) {
     int plen = snprintf(prefix, sizeof(prefix), "%s=", key);
     if (plen <= 0 || (size_t)plen >= sizeof(prefix)) return;
 
+    pthread_mutex_lock(&g_conf_lock);
     FILE *in = fopen(CONF_PATH, "r");
-    char lines[64][256];
+    char lines[256][256];
     int n = 0;
     int replaced = 0;
     if (in) {
-        while (n < 63 && fgets(lines[n], sizeof(lines[n]), in)) {
+        while (n < 255 && fgets(lines[n], sizeof(lines[n]), in)) {
             if (strncmp(lines[n], prefix, (size_t)plen) == 0) {
                 snprintf(lines[n], sizeof(lines[n]), "%s=%d\n", key, val);
                 replaced = 1;
@@ -255,18 +312,34 @@ static void persist_conf_int(const char *key, int val) {
         }
         fclose(in);
     }
-    if (!replaced && n < 64) {
+    if (!replaced && n < 256) {
         snprintf(lines[n++], sizeof(lines[n]), "%s=%d\n", key, val);
     }
-    FILE *out = fopen(CONF_PATH, "w");
+    const char *tmp_path = CONF_PATH ".tmp";
+    FILE *out = fopen(tmp_path, "w");
     if (out) {
-        for (int i = 0; i < n; i++) fputs(lines[i], out);
-        fclose(out);
+        int ok = 1;
+        for (int i = 0; i < n; i++) {
+            if (fputs(lines[i], out) == EOF) { ok = 0; break; }
+        }
+        if (ok && fflush(out) == 0 && fsync(fileno(out)) == 0) {
+            fclose(out);
+            if (rename(tmp_path, CONF_PATH) != 0) {
+                fprintf(stderr, "[conf] atomic rename failed: %s\n", strerror(errno));
+                unlink(tmp_path);
+            }
+        } else {
+            fclose(out);
+            unlink(tmp_path);
+        }
     }
+    pthread_mutex_unlock(&g_conf_lock);
 }
 
 static void persist_wifi_mode(int mode) {
+    pthread_mutex_lock(&g_radio_lock);
     g_wifi_pause_on_usb = mode;
+    pthread_mutex_unlock(&g_radio_lock);
     persist_conf_int("WIFI_PAUSE_ON_USB_AUDIO", mode);
 }
 
@@ -396,7 +469,10 @@ static void send_status_rsp(void) {
         if (read_cmd_line(cmd, tmp, sizeof(tmp)) == 0) (void)sscanf(tmp, "Link quality: %d", &lq);
     }
 
-    const char *wmode = (g_wifi_pause_on_usb == 0) ? "on" : ((g_wifi_pause_on_usb == 2) ? "off" : "auto");
+    pthread_mutex_lock(&g_radio_lock);
+    int w_cfg = g_wifi_pause_on_usb;
+    pthread_mutex_unlock(&g_radio_lock);
+    const char *wmode = (w_cfg == 0) ? "on" : ((w_cfg == 2) ? "off" : "auto");
     char esc_ip[96], esc_name[192];
     json_escape(ip, esc_ip, sizeof(esc_ip));
     json_escape(bt_name, esc_name, sizeof(esc_name));
@@ -428,7 +504,7 @@ static int is_bt_device_connected(const char *mac) {
     return (mac && mac[0]) ? (strstr(conn_chk, mac) != NULL) : (strstr(conn_chk, "Device ") != NULL);
 }
 
-static volatile int g_bt_scan_busy = 0;
+static atomic_int g_bt_scan_busy = 0;
 
 static void *bt_scan_worker(void *arg) {
     (void)arg;
@@ -494,7 +570,7 @@ static void *bt_scan_worker(void *arg) {
     }
     snprintf(json + pos, sizeof(json) - pos, "]}");
     send_usb_rsp(json);
-    g_bt_scan_busy = 0;
+    atomic_store(&g_bt_scan_busy, 0);
     return NULL;
 }
 
@@ -551,6 +627,33 @@ static void *bt_pair_worker(void *arg) {
     return NULL;
 }
 
+static void *status_worker(void *arg) {
+    (void)arg;
+    send_status_rsp();
+    atomic_store(&g_status_busy, 0);
+    return NULL;
+}
+
+static void dispatch_status_async(void) {
+    if (!atomic_exchange(&g_status_busy, 1)) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, status_worker, NULL) == 0) pthread_detach(th);
+        else atomic_store(&g_status_busy, 0);
+    }
+}
+
+static void *bt_forget_worker(void *arg) {
+    char *mac = (char *)arg;
+    char rmcmd[96];
+    snprintf(rmcmd, sizeof(rmcmd), "bluetoothctl remove %s >/dev/null 2>&1", mac);
+    (void)system(rmcmd);
+    (void)system("bluetoothctl pairable on >/dev/null 2>&1");
+    (void)system("bluetoothctl discoverable on >/dev/null 2>&1");
+    send_status_rsp();
+    free(mac);
+    return NULL;
+}
+
 static void handle_control_packet(const uint8_t *buf, ssize_t len) {
     if (len < 5 || len >= 256 || memcmp(buf, "CMD1", 4) != 0) return;
     char cmd[256];
@@ -563,27 +666,25 @@ static void handle_control_packet(const uint8_t *buf, ssize_t len) {
     fprintf(stderr, "[ctl] cmd=%s\n", cmd);
 
     if (strcmp(cmd, "STATUS") == 0) {
-        send_status_rsp();
+        dispatch_status_async();
     } else if (strcmp(cmd, "WIFI:ON") == 0) {
         persist_wifi_mode(0);
-        set_wifi_paused(0);
-        usleep(200000);
-        send_status_rsp();
+        request_wifi_paused(0, 1);
     } else if (strcmp(cmd, "WIFI:AUTO") == 0) {
         persist_wifi_mode(1);
-        if (g_usb_active && g_signal_present) set_wifi_paused(1);
-        else set_wifi_paused(0);
-        send_status_rsp();
+        pthread_mutex_lock(&g_audio_state_lock);
+        int sig = g_signal_present;
+        pthread_mutex_unlock(&g_audio_state_lock);
+        if (g_usb_active && sig) request_wifi_paused(1, 1);
+        else request_wifi_paused(0, 1);
     } else if (strcmp(cmd, "WIFI:OFF") == 0) {
         persist_wifi_mode(2);
-        set_wifi_paused(1);
-        send_status_rsp();
+        request_wifi_paused(1, 1);
     } else if (strcmp(cmd, "BT_SCAN") == 0) {
-        if (!g_bt_scan_busy) {
-            g_bt_scan_busy = 1;
+        if (!atomic_exchange(&g_bt_scan_busy, 1)) {
             pthread_t th;
             if (pthread_create(&th, NULL, bt_scan_worker, NULL) == 0) pthread_detach(th);
-            else g_bt_scan_busy = 0;
+            else atomic_store(&g_bt_scan_busy, 0);
         }
     } else if (strncmp(cmd, "BT_PAIR:", 8) == 0) {
         const char *mac = cmd + 8;
@@ -598,12 +699,12 @@ static void handle_control_packet(const uint8_t *buf, ssize_t len) {
     } else if (strncmp(cmd, "BT_FORGET:", 10) == 0) {
         const char *mac = cmd + 10;
         if (valid_mac(mac)) {
-            char rmcmd[96];
-            snprintf(rmcmd, sizeof(rmcmd), "bluetoothctl remove %s >/dev/null 2>&1", mac);
-            (void)system(rmcmd);
-            (void)system("bluetoothctl pairable on >/dev/null 2>&1");
-            (void)system("bluetoothctl discoverable on >/dev/null 2>&1");
-            send_status_rsp();
+            char *arg = strdup(mac);
+            if (arg) {
+                pthread_t th;
+                if (pthread_create(&th, NULL, bt_forget_worker, arg) == 0) pthread_detach(th);
+                else free(arg);
+            }
         }
     } else if (strncmp(cmd, "LED_CFG:", 8) == 0) {
         int cnt = 0, br = 0, md = 0;
@@ -622,7 +723,7 @@ static void handle_control_packet(const uint8_t *buf, ssize_t len) {
             persist_conf_int("LED_COUNT", cnt);
             persist_conf_int("LED_BRIGHTNESS", br);
             persist_conf_int("LED_MODE", md);
-            send_status_rsp();
+            dispatch_status_async();
         }
     }
 }
@@ -656,14 +757,22 @@ static void *usb_ep2_reader_thread(void *arg) {
             usleep(50000);
             continue;
         }
-        pthread_mutex_lock(&g_usb_lock);
-        int fd = g_ep2_fd;
-        pthread_mutex_unlock(&g_usb_lock);
+        int fd = -1;
+        pthread_mutex_lock(&g_ep2_lock);
+        fd = g_ep2_fd;
         if (fd < 0) {
+            pthread_mutex_unlock(&g_ep2_lock);
             usleep(50000);
             continue;
         }
-        ssize_t n = read(fd, buf, sizeof(buf));
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        ssize_t n = 0;
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            n = read(fd, buf, sizeof(buf));
+        }
+        pthread_mutex_unlock(&g_ep2_lock);
+
         if (n > 0) {
             handle_led_packet(buf, n);
         } else if (n < 0 && errno != EAGAIN && errno != EINTR) {
@@ -691,20 +800,28 @@ static void *usb_ep0_thread(void *arg) {
 
         switch (ev.type) {
         case FUNCTIONFS_ENABLE:
+            pthread_mutex_lock(&g_ep1_write_lock);
+            pthread_mutex_lock(&g_ep2_lock);
             pthread_mutex_lock(&g_usb_lock);
             if (g_ep1_fd < 0) g_ep1_fd = open(FFS_DIR "/ep1", O_WRONLY | O_NONBLOCK);
-            if (g_ep2_fd < 0) g_ep2_fd = open(FFS_DIR "/ep2", O_RDONLY);
+            if (g_ep2_fd < 0) g_ep2_fd = open(FFS_DIR "/ep2", O_RDONLY | O_NONBLOCK);
             g_usb_active = (g_ep1_fd >= 0);
             pthread_mutex_unlock(&g_usb_lock);
+            pthread_mutex_unlock(&g_ep2_lock);
+            pthread_mutex_unlock(&g_ep1_write_lock);
             fprintf(stderr, "[ffs] USB host enabled (ep1=%d ep2=%d)\n", g_ep1_fd, g_ep2_fd);
             break;
         case FUNCTIONFS_DISABLE:
         case FUNCTIONFS_UNBIND:
+            pthread_mutex_lock(&g_ep1_write_lock);
+            pthread_mutex_lock(&g_ep2_lock);
             pthread_mutex_lock(&g_usb_lock);
             g_usb_active = 0;
             if (g_ep1_fd >= 0) { close(g_ep1_fd); g_ep1_fd = -1; }
             if (g_ep2_fd >= 0) { close(g_ep2_fd); g_ep2_fd = -1; }
             pthread_mutex_unlock(&g_usb_lock);
+            pthread_mutex_unlock(&g_ep2_lock);
+            pthread_mutex_unlock(&g_ep1_write_lock);
             fprintf(stderr, "[ffs] USB host disabled\n");
             break;
         case FUNCTIONFS_SETUP:
@@ -828,15 +945,22 @@ static void *led_spi_thread(void *arg) {
     float phase = 0.0f;
     while (g_running) {
         uint64_t now = now_ms();
-        uint64_t since_led = now - g_last_led_pkt_ms;
-        uint64_t since_aud = now - g_last_audio_ms;
+
+        pthread_mutex_lock(&g_audio_state_lock);
+        uint64_t last_aud = g_last_audio_ms;
+        float aud_energy = g_audio_energy;
+        int sig_present = g_signal_present;
+        pthread_mutex_unlock(&g_audio_state_lock);
+        uint64_t since_aud = (now >= last_aud) ? (now - last_aud) : 0;
 
         pthread_mutex_lock(&g_led_lock);
+        uint64_t last_led = g_last_led_pkt_ms;
+        uint64_t since_led = (now >= last_led) ? (now - last_led) : 0;
         int led_count = g_led_count;
         int led_bright = g_led_brightness;
         int led_mode = g_led_mode;
         int host_bright = (int)g_host_brightness;
-        if (led_mode == 0 && since_led < 2500 && g_last_led_pkt_ms > 0) {
+        if (led_mode == 0 && since_led < 2500 && last_led > 0) {
             memcpy(frame, g_led_rgb, (size_t)led_count * 3);
         }
         pthread_mutex_unlock(&g_led_lock);
@@ -853,11 +977,11 @@ static void *led_spi_thread(void *arg) {
                 frame[i * 3 + 1] = (uint8_t)((120.0f + 35.0f * sinf(phase * 0.7f + pos * 3.14f)) * shimmer);
                 frame[i * 3 + 2] = (uint8_t)(28.0f * shimmer);
             }
-        } else if (since_led < 2500 && g_last_led_pkt_ms > 0) {
+        } else if (since_led < 2500 && last_led > 0) {
             eff_bright = (led_bright * host_bright) / 255;
-        } else if (since_aud < 5000 && g_signal_present) {
+        } else if (since_aud < 5000 && sig_present) {
             /* Standalone warm vinyl audio-reactive fallback */
-            float e = g_audio_energy * 2.5f;
+            float e = aud_energy * 2.5f;
             if (e > 1.0f) e = 1.0f;
             phase += 0.015f + e * 0.04f;
             for (int i = 0; i < led_count; i++) {
@@ -1017,14 +1141,18 @@ int main(void) {
     g_ctl_have_udp = (g_chromecast_ip[0] != '\0' &&
                       inet_pton(AF_INET, g_chromecast_ip, &g_ctl_cc_addr.sin_addr) == 1);
     if (g_wifi_pause_on_usb == 2) {
-        set_wifi_paused(1);
+        g_radio_desired_pause = 1;
+        g_wifi_paused = 1;
+        (void)system("rfkill block wifi 2>/dev/null");
     } else {
         (void)system("rfkill unblock wifi 2>/dev/null");
+        g_radio_desired_pause = 0;
         g_wifi_paused = 0;
     }
     init_functionfs();
 
-    pthread_t t_ep0, t_ep2, t_led_udp, t_led_spi;
+    pthread_t t_ep0, t_ep2, t_led_udp, t_led_spi, t_radio;
+    pthread_create(&t_radio, NULL, radio_worker_thread, NULL);
     if (g_ep0_fd >= 0) {
         pthread_create(&t_ep0, NULL, usb_ep0_thread, NULL);
         pthread_create(&t_ep2, NULL, usb_ep2_reader_thread, NULL);
@@ -1049,8 +1177,13 @@ int main(void) {
         char pcm_name[128];
         unsigned int preferred_rate = 44100;
         if (!find_capture_pcm(pcm_name, sizeof(pcm_name), &preferred_rate)) {
+            pthread_mutex_lock(&g_audio_state_lock);
             g_signal_present = 0;
-            if (g_wifi_pause_on_usb != 2) set_wifi_paused(0);
+            pthread_mutex_unlock(&g_audio_state_lock);
+            pthread_mutex_lock(&g_radio_lock);
+            int w_cfg = g_wifi_pause_on_usb;
+            pthread_mutex_unlock(&g_radio_lock);
+            if (w_cfg != 2) request_wifi_paused(0, 0);
             usleep(500000);
             continue;
         }
@@ -1081,26 +1214,34 @@ int main(void) {
                 sum_sq += s * s;
             }
             float rms = sqrtf(sum_sq / (float)(got * 2));
+            int sig_now = (rms > 0.001f);
+            uint64_t tnow = now_ms();
+            pthread_mutex_lock(&g_audio_state_lock);
             g_audio_energy = rms;
-            g_signal_present = (rms > 0.001f);
-            g_last_audio_ms = now_ms();
-            if (g_signal_present) {
-                last_signal_ms = g_last_audio_ms;
+            g_signal_present = sig_now;
+            g_last_audio_ms = tnow;
+            pthread_mutex_unlock(&g_audio_state_lock);
+            if (sig_now) {
+                last_signal_ms = tnow;
             }
+            pthread_mutex_lock(&g_radio_lock);
+            int w_cfg = g_wifi_pause_on_usb;
+            int w_paused = g_wifi_paused;
+            pthread_mutex_unlock(&g_radio_lock);
             if (is_bt_pcm) {
-                if (g_wifi_pause_on_usb == 0) {
-                    set_wifi_paused(0);
-                } else if (g_wifi_pause_on_usb == 2) {
-                    set_wifi_paused(1);
-                } else if (g_wifi_pause_on_usb == 1 && g_usb_active && g_signal_present) {
-                    set_wifi_paused(1);
-                } else if (g_wifi_paused && (!g_usb_active || (now_ms() - last_signal_ms > 20000ULL))) {
-                    set_wifi_paused(0);
+                if (w_cfg == 0) {
+                    request_wifi_paused(0, 0);
+                } else if (w_cfg == 2) {
+                    request_wifi_paused(1, 0);
+                } else if (w_cfg == 1 && g_usb_active && sig_now) {
+                    request_wifi_paused(1, 0);
+                } else if (w_paused && (!g_usb_active || (tnow - last_signal_ms > 20000ULL))) {
+                    request_wifi_paused(0, 0);
                 }
-            } else if (g_wifi_pause_on_usb == 2) {
-                set_wifi_paused(1);
+            } else if (w_cfg == 2) {
+                request_wifi_paused(1, 0);
             } else {
-                set_wifi_paused(0);
+                request_wifi_paused(0, 0);
             }
 
             pkt[0] = 'V'; pkt[1] = 'I'; pkt[2] = 'N'; pkt[3] = '1';
@@ -1109,7 +1250,7 @@ int main(void) {
             pkt[6] = (uint8_t)(rate & 0xFF);
             pkt[7] = (uint8_t)((rate >> 8) & 0xFF);
             pkt[8] = 2;
-            pkt[9] = (uint8_t)(0x01 | (g_signal_present ? 0x02 : 0x00));
+            pkt[9] = (uint8_t)(0x01 | (sig_now ? 0x02 : 0x00));
             pkt[10] = (uint8_t)(got & 0xFF);
             pkt[11] = (uint8_t)((got >> 8) & 0xFF);
             seq++;
@@ -1135,11 +1276,21 @@ int main(void) {
             }
         }
         snd_pcm_close(pcm);
+        pthread_mutex_lock(&g_audio_state_lock);
         g_signal_present = 0;
-        if (g_wifi_pause_on_usb != 2) set_wifi_paused(0);
+        pthread_mutex_unlock(&g_audio_state_lock);
+        pthread_mutex_lock(&g_radio_lock);
+        int w_cfg_end = g_wifi_pause_on_usb;
+        pthread_mutex_unlock(&g_radio_lock);
+        if (w_cfg_end != 2) request_wifi_paused(0, 0);
     }
 
-    if (g_wifi_pause_on_usb != 2) set_wifi_paused(0);
+    pthread_cond_broadcast(&g_radio_cv);
+    pthread_join(t_radio, NULL);
+    pthread_mutex_lock(&g_radio_lock);
+    int w_cfg_exit = g_wifi_pause_on_usb;
+    pthread_mutex_unlock(&g_radio_lock);
+    if (w_cfg_exit != 2) (void)system("rfkill unblock wifi 2>/dev/null");
     if (udp_sock >= 0) close(udp_sock);
     if (g_ep0_fd >= 0) {
         pthread_join(t_ep0, NULL);

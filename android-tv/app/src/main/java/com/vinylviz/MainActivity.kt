@@ -20,9 +20,11 @@ import android.view.KeyEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import com.vinylviz.sendspin.PrefsIdentityStore
 import com.vinylviz.sendspin.SendspinAdvertiser
@@ -74,14 +76,36 @@ class MainActivity : Activity() {
     private lateinit var hudView: TextView
     private lateinit var bridgeHintBox: TextView
 
+    private class MaxHeightScrollView(
+        context: android.content.Context,
+        private val maxH: Int,
+    ) : ScrollView(context) {
+        init {
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            isFocusable = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val capped = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
+            super.onMeasure(widthMeasureSpec, capped)
+        }
+    }
+
     private lateinit var drawerBox: LinearLayout
+    private lateinit var drawerTitleView: TextView
+    private lateinit var drawerScroll: ScrollView
     private lateinit var drawerRows: ArrayList<TextView>
     private lateinit var dspBox: LinearLayout
+    private lateinit var dspTitleView: TextView
+    private lateinit var dspScroll: ScrollView
     private lateinit var dspRows: ArrayList<TextView>
     private lateinit var dspMeterView: TextView
     private lateinit var wizardBox: LinearLayout
     private lateinit var wizardTitle: TextView
     private lateinit var wizardStatus: TextView
+    private lateinit var wizardScroll: ScrollView
     private lateinit var wizardListBox: LinearLayout
     private lateinit var benchResultBox: TextView
     private lateinit var sendspinInfoBox: TextView
@@ -186,17 +210,17 @@ class MainActivity : Activity() {
         avs = AvsBridge(applicationContext)
         ledMapper = LedColorMapper(60)
         renderer = VisualizerRenderer(engine, ledMapper, projectM, avs, applicationContext.cacheDir)
-        engine.onPcmBlock = { pcm, frames ->
+        engine.onPcmBlock = { pcm, frames, agcMult ->
             val cur = renderer.presetIndex.mod(VisualizerRenderer.PRESET_NAMES.size)
             if (cur == VisualizerRenderer.PROJECTM_PRESET_INDEX) {
                 val a = engine.analyzer
                 projectM.feedSculptedPcm(
-                    pcm, frames,
-                    a.lastKick, a.lastSnare, a.lastDownbeat,
-                    a.lastVocalLevel, a.lastVocalOnset, a.onsetSensitivity,
+                    pcm, frames, agcMult,
+                    a.lastSubBass, a.lastKick, a.lastSnare, a.lastDownbeat,
+                    a.lastSectionDrop, a.lastVocalLevel, a.lastVocalOnset, a.onsetSensitivity,
                 )
             } else if (cur == VisualizerRenderer.AVS_PRESET_INDEX) {
-                avs.feedPcm(pcm, frames)
+                avs.feedPcm(pcm, frames, agcMult)
             }
         }
         renderer.presetIndex = prefs.getInt("preset_idx", 0)
@@ -227,7 +251,7 @@ class MainActivity : Activity() {
             identityStore = sendspinIdentity,
             clientName = "VinylViz TV",
             port = 8928,
-            softwareVersion = "4.5.0",
+            softwareVersion = "4.6.0",
             log = { msg -> android.util.Log.i("VinylViz", "[Sendspin] $msg") },
         )
         sendspinAdvertiser = SendspinAdvertiser(applicationContext) { ok, msg ->
@@ -408,6 +432,7 @@ class MainActivity : Activity() {
         glView = GLSurfaceView(this).apply {
             setEGLConfigChooser(8, 8, 8, 0, 0, 0)
             setEGLContextClientVersion(3)
+            preserveEGLContextOnPause = true
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
             holder.addCallback(object : SurfaceHolder.Callback {
@@ -461,60 +486,84 @@ class MainActivity : Activity() {
             ).apply { setMargins(36, 16, 36, 26) }
         )
 
-        // Left-side D-Pad Settings Drawer (18 compact rows)
+        val screenH = resources.displayMetrics.heightPixels.coerceAtLeast(540)
+
+        // Left-side D-Pad Settings Drawer (18 scrollable rows)
         drawerBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(22, 16, 22, 16)
             background = cardBg(0xE8)
             visibility = View.GONE
         }
-        val dTitle = TextView(this).apply {
+        drawerTitleView = TextView(this).apply {
             setTextColor(0xFF7BE0FF.toInt())
             textSize = 16.5f
             typeface = Typeface.DEFAULT_BOLD
-            text = "VinylViz Settings  (◀/▶ Change  •  OK Select  •  BACK Close)"
+            text = "VinylViz Settings  (▲/▼ Scroll  •  ◀/▶ Change  •  OK Select)"
             setPadding(8, 0, 8, 8)
         }
-        drawerBox.addView(dTitle)
+        drawerBox.addView(drawerTitleView)
+        val drawerList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         drawerRows = ArrayList()
         for (i in 0 until 18) {
             val row = TextView(this).apply {
                 textSize = 13.5f
-                setPadding(16, 4, 16, 4)
+                setPadding(16, 6, 16, 6)
             }
             drawerRows.add(row)
-            drawerBox.addView(row)
+            drawerList.addView(row)
         }
+        drawerScroll = MaxHeightScrollView(this, (screenH * 0.72f).toInt()).apply {
+            addView(
+                drawerList,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+            )
+        }
+        drawerBox.addView(
+            drawerScroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
         root.addView(
             drawerBox,
-            FrameLayout.LayoutParams(680, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START)
+            FrameLayout.LayoutParams(700, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START)
                 .apply { setMargins(36, 16, 20, 16) }
         )
 
-        // Left-side Live Audio Reactivity & DSP Tuning Sub-Menu (15 rows + live telemetry)
+        // Left-side Live Audio Reactivity & DSP Tuning Sub-Menu (15 scrollable rows + pinned live telemetry)
         dspBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(22, 16, 22, 16)
             background = cardBg(0xD8)
             visibility = View.GONE
         }
-        val dspTitle = TextView(this).apply {
+        dspTitleView = TextView(this).apply {
             setTextColor(0xFF7BE0FF.toInt())
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
             text = "Audio Reactivity & DSP  (◀/▶ Tune  •  OK Toggle  •  BACK Return)"
             setPadding(8, 0, 8, 8)
         }
-        dspBox.addView(dspTitle)
+        dspBox.addView(dspTitleView)
+        val dspList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         dspRows = ArrayList()
         for (i in 0 until 15) {
             val row = TextView(this).apply {
                 textSize = 13.5f
-                setPadding(16, 4, 16, 4)
+                setPadding(16, 6, 16, 6)
             }
             dspRows.add(row)
-            dspBox.addView(row)
+            dspList.addView(row)
         }
+        dspScroll = MaxHeightScrollView(this, (screenH * 0.66f).toInt()).apply {
+            addView(
+                dspList,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+            )
+        }
+        dspBox.addView(
+            dspScroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
         dspMeterView = TextView(this).apply {
             setTextColor(0xFFB8D4FF.toInt())
             textSize = 12.5f
@@ -524,11 +573,11 @@ class MainActivity : Activity() {
         dspBox.addView(dspMeterView)
         root.addView(
             dspBox,
-            FrameLayout.LayoutParams(620, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START)
+            FrameLayout.LayoutParams(640, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START)
                 .apply { setMargins(36, 16, 20, 16) }
         )
 
-        // Centered First-Time / Bluetooth Emitter Setup Wizard
+        // Centered First-Time / Bluetooth Emitter Setup Wizard (scrollable emitter list)
         wizardBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(30, 24, 30, 24)
@@ -547,9 +596,18 @@ class MainActivity : Activity() {
             setPadding(0, 6, 0, 14)
         }
         wizardListBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wizardScroll = MaxHeightScrollView(this, (screenH * 0.56f).toInt()).apply {
+            addView(
+                wizardListBox,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+            )
+        }
         wizardBox.addView(wizardTitle)
         wizardBox.addView(wizardStatus)
-        wizardBox.addView(wizardListBox)
+        wizardBox.addView(
+            wizardScroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
         root.addView(
             wizardBox,
             FrameLayout.LayoutParams(740, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
@@ -786,6 +844,7 @@ class MainActivity : Activity() {
         a.scopeTriggerEnabled = prefs.getBoolean("dsp_trigger", true)
         a.ambientIdleEnabled = prefs.getBoolean("dsp_idle", true)
         a.rumbleFilterEnabled = prefs.getBoolean("dsp_rumble", true)
+        a.softKneeEnabled = prefs.getBoolean("dsp_soft_knee", dspProfileName != "Studio Accurate")
         val timbre = prefs.getBoolean("dsp_timbre", true)
         renderer.timbreColorEnabled = timbre
         ledMapper.timbreColorEnabled = timbre
@@ -809,6 +868,7 @@ class MainActivity : Activity() {
             .putBoolean("dsp_melody_orb", renderer.melodyOrbEnabled)
             .putBoolean("dsp_idle", a.ambientIdleEnabled)
             .putBoolean("dsp_rumble", a.rumbleFilterEnabled)
+            .putBoolean("dsp_soft_knee", a.softKneeEnabled)
             .apply()
     }
 
@@ -884,6 +944,7 @@ class MainActivity : Activity() {
             "Melody Orb Sphere:  ${if (renderer.melodyOrbEnabled) "ON" else "OFF"}",
             "Reset to Balanced Vinyl  [OK]",
         )
+        dspTitleView.text = "Audio Reactivity & DSP [${dspSelected + 1}/${dspRows.size}]  (◀/▶ Tune • OK Toggle • BACK)"
         for (i in dspRows.indices) {
             val tv = dspRows[i]
             val sel = (i == dspSelected)
@@ -892,19 +953,23 @@ class MainActivity : Activity() {
             tv.setBackgroundColor(if (sel) 0xFF7BE0FF.toInt() else Color.TRANSPARENT)
             tv.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         }
+        if (dspSelected in dspRows.indices) {
+            scrollRowIntoView(dspScroll, dspRows[dspSelected])
+        }
         val m = a.latestSnapshot().metrics
         val kDot = if (m.kick > 0.25f) "●" else "○"
         val sDot = if (m.snare > 0.25f) "●" else "○"
         val hDot = if (m.hihat > 0.25f) "●" else "○"
         val mDot = if (m.melodyOnset > 0.25f || m.melodyStrength > 0.45f) "●" else "○"
         val vDot = if (m.vocalOnset > 0.25f || m.vocalLevel > 0.40f) "●" else "○"
+        val dDot = if (m.sectionDrop > 0.25f || m.downbeat > 0.45f) "●" else "○"
         val bpmStr = if (m.bpm > 1f) "${m.bpm.roundToInt()} BPM" else "--- BPM"
         val noteStr = AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]
         val hypePct = (m.hype * 100f).roundToInt()
         val idleTag = if (m.idleLevel > 0.25f) " | IDLE" else ""
         dspMeterView.text = String.format(
-            "AGC %.2fx | %s | Key %s | Hype %d%% | K%s S%s H%s M%s V%s%s",
-            a.agcMultiplier, bpmStr, noteStr, hypePct, kDot, sDot, hDot, mDot, vDot, idleTag
+            "AGC %.2fx | %s | Key %s | Hype %d%% | K%s S%s H%s M%s V%s D%s%s",
+            a.agcMultiplier, bpmStr, noteStr, hypePct, kDot, sDot, hDot, mDot, vDot, dDot, idleTag
         )
     }
 
@@ -1107,6 +1172,7 @@ class MainActivity : Activity() {
             "Auto-Cycle Presets:  $cycleName",
             "GPU FPS Benchmark (${VisualizerRenderer.PRESET_NAMES.size} Presets):  Live $fpsStr fps  •  [OK to Run]",
         )
+        drawerTitleView.text = "VinylViz Settings [${drawerSelected + 1}/${drawerRows.size}]  (▲/▼ Scroll • ◀/▶ Change • OK)"
         for (i in drawerRows.indices) {
             val tv = drawerRows[i]
             val sel = (i == drawerSelected)
@@ -1114,6 +1180,26 @@ class MainActivity : Activity() {
             tv.setTextColor(if (sel) 0xFF0A101D.toInt() else Color.WHITE)
             tv.setBackgroundColor(if (sel) 0xFF7BE0FF.toInt() else Color.TRANSPARENT)
             tv.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+        if (drawerSelected in drawerRows.indices) {
+            scrollRowIntoView(drawerScroll, drawerRows[drawerSelected])
+        }
+    }
+
+    private fun scrollRowIntoView(scroll: ScrollView, row: View) {
+        scroll.post {
+            val viewH = scroll.height
+            if (viewH <= 0) return@post
+            val pad = 16
+            val top = row.top
+            val bot = row.bottom
+            val curY = scroll.scrollY
+            val targetY = when {
+                top - pad < curY -> (top - pad).coerceAtLeast(0)
+                bot + pad > curY + viewH -> (bot + pad - viewH).coerceAtLeast(0)
+                else -> curY
+            }
+            if (targetY != curY) scroll.smoothScrollTo(0, targetY)
         }
     }
 
@@ -1322,6 +1408,7 @@ class MainActivity : Activity() {
             tv.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             wizardListBox.addView(tv)
         }
+        wizardListBox.getChildAt(wizardSelected)?.let { scrollRowIntoView(wizardScroll, it) }
     }
 
     private fun activateWizardSelection() {
@@ -1393,7 +1480,7 @@ class MainActivity : Activity() {
         val a = engine.analyzer
         val m = a.latestSnapshot().metrics
         writer.println("${prefix}VinylVizStats: ${engine.debugSummary} fps=${String.format("%.1f", renderer.currentFps)} cpuMs=${String.format("%.2f", renderer.avgCpuMs)} [${renderer.avgBreakStr}] p=${renderer.presetIndex} wmpSub=${renderer.wmpSubPreset} avsSub=${avs.presetIndex} pmSub=${projectM.presetIndex} pmSkipped=${projectM.skippedFailedCount} avsLoaded=${AvsBridge.nativeLoaded} pmLoaded=${ProjectMBridge.nativeLoaded} ov=${renderer.overlayMode} cycle=${renderer.autoCycleMode} ledPat=${ledMapper.patternIndex} favs=${favoriteSet.size} fbo=${renderer.activeFboWidth}x${renderer.activeFboHeight} scr=${renderer.screenWidth}x${renderer.screenHeight} blit=${renderer.blitMode} shInit=${renderer.shaderInitMs}ms cache=${renderer.shaderCacheHits}/${renderer.shaderCacheTotal} fbFetch=${renderer.fbFetchActive} bufMs=${String.format("%.0f", engine.audioBufferLatencyMs)} tracing=${renderer.isTracing}")
-        writer.println("${prefix}VinylVizDsp: profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} knee=${a.softKneeEnabled} timbre=${renderer.timbreColorEnabled} melOrb=${renderer.melodyOrbEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) rumble=${a.rumbleFilterEnabled} bpm=${String.format("%.1f", m.bpm)} key=${AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]} hype=${String.format("%.2f", m.hype)} kick=${String.format("%.2f", m.kick)} snare=${String.format("%.2f", m.snare)} hat=${String.format("%.2f", m.hihat)} melP=${String.format("%.2f", m.melodyPitch)} melS=${String.format("%.2f", m.melodyStrength)} melO=${String.format("%.2f", m.melodyOnset)} melPan=${String.format("%.2f", m.melodyPan)} vox=${String.format("%.2f", m.vocalLevel)}/${String.format("%.2f", m.vocalOnset)} db=${String.format("%.2f", m.downbeat)}")
+        writer.println("${prefix}VinylVizDsp: dspNative=${AudioAnalyzer.nativeLoaded} profile=$dspProfileName agc=${a.autoGainEnabled}(${String.format("%.2f", a.agcMultiplier)}) gain=${String.format("%.2f", a.gain)} tilt=${String.format("%.2f", a.trebleTilt)} floor=${a.noiseFloorDb.roundToInt()}dB grav=${String.format("%.2f", a.gravityStrength)} smooth=${String.format("%.2f", a.spatialSmooth)} onset=${String.format("%.2f", a.onsetSensitivity)} motion=${String.format("%.2f", a.audioTimeScale)} trig=${a.scopeTriggerEnabled} knee=${a.softKneeEnabled} timbre=${renderer.timbreColorEnabled} melOrb=${renderer.melodyOrbEnabled} idle=${a.ambientIdleEnabled}(${String.format("%.2f", m.idleLevel)}) rumble=${a.rumbleFilterEnabled} bpm=${String.format("%.1f", m.bpm)} key=${AudioAnalyzer.NOTE_NAMES[m.dominantPitch.coerceIn(0, 11)]} hype=${String.format("%.2f", m.hype)} sub=${String.format("%.2f", m.subBass)} kick=${String.format("%.2f", m.kick)} snare=${String.format("%.2f", m.snare)} hat=${String.format("%.2f", m.hihat)} melP=${String.format("%.2f", m.melodyPitch)} melS=${String.format("%.2f", m.melodyStrength)} melO=${String.format("%.2f", m.melodyOnset)} melPan=${String.format("%.2f", m.melodyPan)} vox=${String.format("%.2f", m.vocalLevel)}/${String.format("%.2f", m.vocalOnset)} db=${String.format("%.2f", m.downbeat)} chd=${String.format("%.2f", m.chordChange)} drp=${String.format("%.2f", m.sectionDrop)} elec=${String.format("%.2f", m.electronicScore)}")
         writer.println("${prefix}VinylVizSendspin: enabled=$sendspinEnabled listening=${sendspinStatus.listening} mdns=$sendspinMdnsOk connected=${sendspinStatus.connected} server=${sendspinStatus.serverName} paired=${sendspinStatus.paired} streaming=${sendspinStatus.streaming} offsetMs=${String.format("%.2f", sendspinStatus.clockOffsetMs)} lyrics=$lyricsEnabled udMode=${upDownMode.name} meta=${sendspinMeta.title}|${sendspinMeta.artist}")
         writer.println("${prefix}VinylVizPi: $piSummary")
         if (renderer.isBenchmarking) {

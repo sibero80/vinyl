@@ -142,7 +142,7 @@ class AudioAnalyzerReactivityTest {
         for (h in 0 until hops) {
             System.arraycopy(track.pcm, h * block * 2, blk, 0, block * 2)
             analyzer.pushStereoPcm16(blk, block)
-            val m = analyzer.computeSnapshot()
+            val m = analyzer.computeSnapshot().copy()
             out.add((h * block.toDouble() / sr) to m)
         }
         return out
@@ -279,5 +279,274 @@ class AudioAnalyzerReactivityTest {
         }
         val recall = hits.toDouble() / hats.size
         assertTrue("Expected Hi-Hat recall >= 0.75, got $recall ($hits/${hats.size})", recall >= 0.75)
+    }
+
+    @Test
+    fun nativeDspLoaded() {
+        assertTrue("Expected native C++ libvinylviz_dsp.so to be loaded in JVM tests", AudioAnalyzer.nativeLoaded)
+    }
+
+    @Test
+    fun musicalBandCrossoverAccuracy() {
+        fun testTone(freqHz: Double): AudioAnalyzer.FrameMetrics {
+            val analyzer = AudioAnalyzer()
+            analyzer.autoGainEnabled = false
+            analyzer.gain = 1.0f
+            val blk = ShortArray(block * 2)
+            var last = AudioAnalyzer.FrameMetrics()
+            for (h in 0 until 15) {
+                for (i in 0 until block) {
+                    val t = (h * block + i).toDouble() / sr
+                    val v = (0.5 * sin(2.0 * PI * freqHz * t) * 32767.0).toInt().toShort()
+                    blk[i * 2] = v
+                    blk[i * 2 + 1] = v
+                }
+                analyzer.pushStereoPcm16(blk, block)
+                last = analyzer.computeSnapshot().copy()
+            }
+            analyzer.destroy()
+            return last
+        }
+
+        val sub = testTone(55.0)
+        assertTrue("55 Hz should dominate subBass (${sub.subBass}) over high (${sub.high})", sub.subBass > 0.55f && sub.subBass > sub.high * 3f)
+
+        val punch = testTone(140.0)
+        assertTrue("140 Hz should activate punchBass (${punch.punchBass}) and bass (${punch.bass})", punch.punchBass > 0.55f && punch.bass > punch.high * 2f)
+
+        val voxMid = testTone(2000.0)
+        assertTrue("2 kHz should activate mid (${voxMid.mid}) over subBass (${voxMid.subBass}) and high (${voxMid.high})", voxMid.mid > 0.25f && voxMid.mid > voxMid.subBass * 2f && voxMid.mid > voxMid.high * 2f)
+
+        val air = testTone(8000.0)
+        assertTrue("8 kHz should dominate high (${air.high}) over bass (${air.bass})", air.high > 0.45f && air.high > air.bass * 3f)
+    }
+
+    @Test
+    fun chordChangeHcdfDetection() {
+        val durSec = 10.0
+        val n = (durSec * sr).toInt()
+        val pcm = ShortArray(n * 2)
+        // C major (0..4s) -> F# major (4..7s) -> A minor (7..10s)
+        val cMaj = doubleArrayOf(130.81, 164.81, 196.00, 261.63, 329.63)
+        val fsMaj = doubleArrayOf(185.00, 233.08, 277.18, 369.99, 466.16)
+        val aMin = doubleArrayOf(110.00, 164.81, 220.00, 261.63, 329.63)
+        for (i in 0 until n) {
+            val t = i.toDouble() / sr
+            val chord = when {
+                t < 4.0 -> cMaj
+                t < 7.0 -> fsMaj
+                else -> aMin
+            }
+            var v = 0.0
+            for (f in chord) v += 0.14 * sin(2.0 * PI * f * t)
+            val s = (v * 32767.0).toInt().coerceIn(-32767, 32767).toShort()
+            pcm[i * 2] = s
+            pcm[i * 2 + 1] = s
+        }
+        val track = SynthTrack(pcm, emptyList(), emptyList(), emptyList(), 120.0)
+        val trace = runAnalyzer(track, 1.0f)
+        val steadyMax = trace.filter { it.first in 2.2..3.8 }.maxOf { it.second.chordChange }
+        val shiftPeak = trace.filter { it.first in 4.0..5.0 }.maxOf { it.second.chordChange }
+        assertTrue("Expected chordChange impulse at C->F# shift (peak=$shiftPeak vs steady=$steadyMax)", shiftPeak > 0.30f && shiftPeak > steadyMax * 2.0f)
+    }
+
+    @Test
+    fun barOneDownbeatLockOnChordAndKick() {
+        val durSec = 16.0
+        val n = (durSec * sr).toInt()
+        val l = DoubleArray(n)
+        val r = DoubleArray(n)
+        val beatDt = 0.5 // 120 BPM
+        val rng = Random(7)
+        val chords = arrayOf(
+            doubleArrayOf(130.81, 196.00, 261.63, 329.63), // C
+            doubleArrayOf(146.83, 220.00, 293.66, 349.23), // Dm
+            doubleArrayOf(196.00, 246.94, 293.66, 392.00), // G
+            doubleArrayOf(164.81, 246.94, 329.63, 392.00), // Em
+        )
+        for (bar in 0 until 8) {
+            val barT = bar * 2.0 + 0.1
+            val chord = chords[bar % 4]
+            val cStart = (barT * sr).toInt()
+            val cEnd = min(n, ((barT + 1.98) * sr).toInt())
+            for (i in cStart until cEnd) {
+                val t = i.toDouble() / sr
+                var v = 0.0
+                for (f in chord) v += 0.10 * sin(2.0 * PI * f * t)
+                l[i] += v; r[i] += v
+            }
+            for (b in 0 until 4) {
+                val t0 = barT + b * beatDt
+                val i0 = (t0 * sr).toInt()
+                if (b == 0 || b == 2) {
+                    val amp = if (b == 0) 0.85 else 0.55
+                    val m = min((0.24 * sr).toInt(), n - i0)
+                    var ph = 0.0
+                    for (k in 0 until m) {
+                        val tt = k.toDouble() / sr
+                        ph += 2.0 * PI * (48.0 + 95.0 * exp(-tt * 36.0)) / sr
+                        val kv = amp * exp(-tt * 11.0) * sin(ph)
+                        l[i0 + k] += kv; r[i0 + k] += kv
+                    }
+                } else {
+                    val m = min((0.18 * sr).toInt(), n - i0)
+                    for (k in 0 until m) {
+                        val tt = k.toDouble() / sr
+                        val sn = 0.28 * exp(-tt * 20.0) * sin(2.0 * PI * 200.0 * tt) +
+                            0.32 * exp(-tt * 16.0) * (rng.nextDouble() * 2.0 - 1.0)
+                        l[i0 + k] += sn; r[i0 + k] += sn
+                    }
+                }
+            }
+        }
+        val pcm = ShortArray(n * 2)
+        for (i in 0 until n) {
+            pcm[i * 2] = (tanh(l[i]) * 32767.0).toInt().coerceIn(-32767, 32767).toShort()
+            pcm[i * 2 + 1] = (tanh(r[i]) * 32767.0).toInt().coerceIn(-32767, 32767).toShort()
+        }
+        val track = SynthTrack(pcm, emptyList(), emptyList(), emptyList(), 120.0)
+        val trace = runAnalyzer(track, 1.4f)
+        // After lock-in (bars 4..7), check downbeat peaks land near bar starts (t = 8.1, 10.1, 12.1, 14.1)
+        val barStarts = listOf(8.1, 10.1, 12.1, 14.1)
+        val hitsOnBar1 = barStarts.count { bt ->
+            trace.any { (t, m) -> t in (bt - 0.14)..(bt + 0.14) && m.downbeat > 0.65f }
+        }
+        assertTrue("Expected Bar-1 downbeat lock on >= 3/4 bars, got $hitsOnBar1/4", hitsOnBar1 >= 3)
+    }
+
+    @Test
+    fun electronicBreakdownToDropDetection() {
+        val durSec = 10.0
+        val n = (durSec * sr).toInt()
+        val l = DoubleArray(n)
+        val r = DoubleArray(n)
+        // 0..3s: quiet atmospheric breakdown pad (no drums)
+        // 3..9s: heavy 128 BPM electronic 4-on-floor kick drop
+        for (i in 0 until n) {
+            val t = i.toDouble() / sr
+            l[i] += 0.15 * sin(2.0 * PI * 220.0 * t)
+            r[i] += 0.15 * sin(2.0 * PI * 330.0 * t)
+        }
+        var tK = 3.2
+        while (tK < 9.5) {
+            val i0 = (tK * sr).toInt()
+            val m = min((0.28 * sr).toInt(), n - i0)
+            var ph = 0.0
+            for (k in 0 until m) {
+                val tt = k.toDouble() / sr
+                ph += 2.0 * PI * (48.0 + 115.0 * exp(-tt * 34.0)) / sr
+                val kv = 0.85 * exp(-tt * 9.5) * sin(ph)
+                l[i0 + k] += kv; r[i0 + k] += kv
+            }
+            tK += 60.0 / 128.0
+        }
+        val pcm = ShortArray(n * 2)
+        for (i in 0 until n) {
+            pcm[i * 2] = (tanh(l[i]) * 32767.0).toInt().coerceIn(-32767, 32767).toShort()
+            pcm[i * 2 + 1] = (tanh(r[i]) * 32767.0).toInt().coerceIn(-32767, 32767).toShort()
+        }
+        val track = SynthTrack(pcm, emptyList(), emptyList(), emptyList(), 128.0)
+        val trace = runAnalyzer(track, 1.4f)
+        val dropPeak = trace.filter { it.first in 3.0..4.5 }.maxOf { it.second.sectionDrop }
+        assertTrue("Expected sectionDrop impulse entering drop from breakdown, got $dropPeak", dropPeak > 0.65f)
+    }
+
+    @Test
+    fun audioResamplerSmoothness() {
+        fun checkRate(inRate: Int, outRate: Int, freq: Double) {
+            val resampler = CubicStereoResampler()
+            val chunkFrames = 512
+            var inCursor = 0
+            val outAll = ArrayList<Short>()
+            for (c in 0 until 20) {
+                val chunk = ShortArray(chunkFrames * 2)
+                for (i in 0 until chunkFrames) {
+                    val v = (0.6 * sin(2.0 * PI * freq * (inCursor + i) / inRate) * 32767.0).toInt().toShort()
+                    chunk[i * 2] = v
+                    chunk[i * 2 + 1] = v
+                }
+                inCursor += chunkFrames
+                val (out, frames) = resampler.process(chunk, chunkFrames, inRate, outRate)
+                assertTrue("Expected exact output sizing", out.size == frames * 2)
+                for (i in 0 until frames) outAll.add(out[i * 2])
+            }
+            val expectedStepMax = 0.6 * 32767.0 * (2.0 * PI * freq / outRate) * 1.45
+            var maxJump = 0
+            for (i in 2 until outAll.size) {
+                val jump = abs(outAll[i].toInt() - outAll[i - 1].toInt())
+                if (jump > maxJump) maxJump = jump
+            }
+            assertTrue("Cubic resampler ($inRate->$outRate) boundary click (maxJump=$maxJump > $expectedStepMax)", maxJump < expectedStepMax)
+
+            // Verify analytic sine accuracy across chunk boundaries (stream index starts at input frame -1.0 -> offset +1.0)
+            val startIn = 100
+            val checkN = min(4000, outAll.size - 200)
+            var sqErr = 0.0
+            for (k in 0 until checkN) {
+                val outIdx = startIn + k
+                val inPos = -1.0 + outIdx.toDouble() * inRate.toDouble() / outRate.toDouble()
+                val expected = 0.6 * sin(2.0 * PI * freq * inPos / inRate)
+                val actual = outAll[outIdx].toDouble() / 32767.0
+                val diff = actual - expected
+                sqErr += diff * diff
+            }
+            val rmsErr = sqrt(sqErr / checkN)
+            assertTrue("Cubic resampler ($inRate->$outRate) RMS error too high: $rmsErr", rmsErr < 0.003)
+        }
+        checkRate(44100, 48000, 440.0)
+        checkRate(96000, 48000, 1000.0)
+    }
+
+    @Test
+    fun tripleBufferConcurrentReadWriteSafety() {
+        val analyzer = AudioAnalyzer()
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val err = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val blk = ShortArray(block * 2)
+        for (i in 0 until block) {
+            val s = (0.5 * sin(2.0 * PI * 180.0 * i / sr) * 32767.0).toInt().toShort()
+            blk[i * 2] = s
+            blk[i * 2 + 1] = s
+        }
+        val writer = Thread {
+            try {
+                for (k in 0 until 200) {
+                    analyzer.pushStereoPcm16(blk, block)
+                    analyzer.computeSnapshot()
+                }
+            } catch (t: Throwable) {
+                err.compareAndSet(null, t)
+            } finally {
+                running.set(false)
+            }
+        }
+        val readers = (0 until 2).map {
+            Thread {
+                try {
+                    val bands = FloatArray(64)
+                    while (running.get()) {
+                        val snap = analyzer.acquireSnapshot()
+                        try {
+                            val m = snap.metrics
+                            if (m.bass.isNaN() || m.kick.isNaN() || m.vocalLevel.isNaN()) {
+                                throw AssertionError("NaN metric observed under concurrent reads")
+                            }
+                            System.arraycopy(snap.bands64, 0, bands, 0, 64)
+                        } finally {
+                            analyzer.releaseSnapshot(snap)
+                        }
+                        analyzer.snapshot(bands)
+                    }
+                } catch (t: Throwable) {
+                    err.compareAndSet(null, t)
+                }
+            }
+        }
+        writer.start()
+        readers.forEach { it.start() }
+        writer.join(5000)
+        readers.forEach { it.join(5000) }
+        analyzer.destroy()
+        assertTrue("Concurrent DSP access failed: ${err.get()}", err.get() == null)
     }
 }

@@ -561,9 +561,9 @@ class SendspinSatellite(
                 synchronized(sess.sendLock) {
                     sess.transport = newTr
                     sess.matchedCategory = actualCat
+                    oldTr.destroy()
                 }
                 updateStatus(paired = actualCat == PskCategory.LONG_TERM)
-                oldTr.destroy()
             }
 
             "server/pair-finalize" -> {
@@ -856,12 +856,12 @@ class SendspinSatellite(
     }
 
     private fun sendEncryptedJson(sess: SessionState, type: String, payload: JSONObject) {
-        val tr = sess.transport ?: return
         val jsonBytes = JSONObject().put("type", type).put("payload", payload).toString().toByteArray(Charsets.UTF_8)
         val frame = ByteArray(1 + jsonBytes.size)
         frame[0] = 0
         System.arraycopy(jsonBytes, 0, frame, 1, jsonBytes.size)
         synchronized(sess.sendLock) {
+            val tr = sess.transport ?: return
             if (!sess.conn.isOpen) return
             val encrypted = tr.encrypt(frame)
             sess.conn.send(encrypted)

@@ -180,11 +180,12 @@ class UsbVinylTransport(
         }
     }
 
-    fun sendLedPacket(pkt: ByteArray): Boolean {
+    fun sendLedPacket(pkt: ByteArray, len: Int = pkt.size): Boolean {
         val c = conn ?: return false
         val ep = epOut ?: return false
+        val sendLen = len.coerceIn(0, pkt.size)
         synchronized(epOutLock) {
-            return c.bulkTransfer(ep, pkt, pkt.size, 20) >= 0
+            return c.bulkTransfer(ep, pkt, sendLen, 20) >= 0
         }
     }
 

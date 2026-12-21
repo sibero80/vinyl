@@ -60,11 +60,12 @@ class UdpVinylTransport(
         }
     }
 
-    fun sendLedPacket(pkt: ByteArray): Boolean {
+    fun sendLedPacket(pkt: ByteArray, len: Int = pkt.size): Boolean {
         val dst = lastSender ?: return false
         val s = txSocket ?: return false
+        val sendLen = len.coerceIn(0, pkt.size)
         return try {
-            s.send(DatagramPacket(pkt, pkt.size, dst, ledPort))
+            s.send(DatagramPacket(pkt, sendLen, dst, ledPort))
             true
         } catch (_: Exception) {
             false

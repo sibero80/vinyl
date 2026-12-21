@@ -68,7 +68,7 @@ class AudioEngine(
     @Volatile var externalPlayedSec: Float = -1f
         private set
     @Volatile var onControlResponse: ((String) -> Unit)? = null
-    @Volatile var onPcmBlock: ((ShortArray, Int) -> Unit)? = null
+    @Volatile var onPcmBlock: ((ShortArray, Int, Float) -> Unit)? = null
 
     @Volatile private var demoTrackPcm: ShortArray? = null
 
@@ -88,7 +88,17 @@ class AudioEngine(
     @Volatile private var activeTrack: AudioTrack? = null
 
     private val ledLock = Object()
-    private var pendingLedPkt: ByteArray? = null
+    private var ledBufWrite = ByteArray(8 + 300 * 3)
+    private var ledBufSend = ByteArray(8 + 300 * 3)
+    private var pendingLedLen = 0
+
+    private val hwHeadLock = Any()
+    private var hwHeadUnwrapped = 0L
+    private var hwHeadLastRaw = 0L
+    private var hwHeadInit = false
+
+    private val sendspinResampler = CubicStereoResampler()
+    private var lastSendspinRate = OUT_RATE
 
     private val ringL = FloatArray(RING_FRAMES)
     private val ringR = FloatArray(RING_FRAMES)
@@ -162,10 +172,11 @@ class AudioEngine(
         }
         usbTransport.stop()
         udpTransport.stop()
-        analyzer.stopDspThread()
+        onPcmBlock = null
         dspFeedThread?.join(500)
         playThread?.join(800)
         ledThread?.join(500)
+        analyzer.destroy()
     }
 
     fun cycleMode(): InputMode {
@@ -190,6 +201,7 @@ class AudioEngine(
             synchronized(sendspinLock) {
                 sendspinQueue.clear()
                 sendspinFadeGain = 0f
+                sendspinResampler.reset()
             }
         }
     }
@@ -231,25 +243,22 @@ class AudioEngine(
 
         val outSamples: ShortArray
         val outFrames: Int
-        if (sampleRate == OUT_RATE || inFrames < 2) {
+        if (sampleRate == OUT_RATE) {
             outSamples = stereoIn
             outFrames = inFrames
+            lastSendspinRate = OUT_RATE
         } else {
-            outFrames = max(1, ((inFrames.toLong() * OUT_RATE) / sampleRate).toInt())
-            outSamples = ShortArray(outFrames * 2)
-            val ratio = (inFrames - 1).toDouble() / max(1, outFrames - 1).toDouble()
-            for (i in 0 until outFrames) {
-                val p = i * ratio
-                val idx = p.toInt().coerceIn(0, inFrames - 2)
-                val f = (p - idx).toFloat()
-                val l0 = stereoIn[idx * 2].toFloat()
-                val r0 = stereoIn[idx * 2 + 1].toFloat()
-                val l1 = stereoIn[(idx + 1) * 2].toFloat()
-                val r1 = stereoIn[(idx + 1) * 2 + 1].toFloat()
-                outSamples[i * 2] = (l0 + (l1 - l0) * f).toInt().coerceIn(-32767, 32767).toShort()
-                outSamples[i * 2 + 1] = (r0 + (r1 - r0) * f).toInt().coerceIn(-32767, 32767).toShort()
+            val res = synchronized(sendspinLock) {
+                if (sampleRate != lastSendspinRate) {
+                    sendspinResampler.reset()
+                    lastSendspinRate = sampleRate
+                }
+                sendspinResampler.process(stereoIn, inFrames, sampleRate, OUT_RATE)
             }
+            outSamples = res.first
+            outFrames = res.second
         }
+        if (outFrames <= 0) return
 
         synchronized(sendspinLock) {
             while (sendspinQueue.size >= 1500) {
@@ -273,6 +282,7 @@ class AudioEngine(
             if (fromLocalUs == null) {
                 sendspinQueue.clear()
                 sendspinFadeGain = 0f
+                sendspinResampler.reset()
                 return
             }
             while (sendspinQueue.isNotEmpty()) {
@@ -467,31 +477,61 @@ class AudioEngine(
 
     fun sendLedFrame(pkt: ByteArray) {
         synchronized(ledLock) {
-            pendingLedPkt = pkt.copyOf()
+            if (ledBufWrite.size < pkt.size) {
+                ledBufWrite = ByteArray(pkt.size)
+                ledBufSend = ByteArray(pkt.size)
+            }
+            System.arraycopy(pkt, 0, ledBufWrite, 0, pkt.size)
+            pendingLedLen = pkt.size
             ledLock.notify()
+        }
+    }
+
+    private fun readUnwrappedHead(track: AudioTrack): Long {
+        val raw = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+        synchronized(hwHeadLock) {
+            if (!hwHeadInit) {
+                hwHeadInit = true
+                hwHeadUnwrapped = raw
+                hwHeadLastRaw = raw
+            } else if (raw != hwHeadLastRaw) {
+                // Handle unsigned 32-bit rollover cleanly (wraps every ~24.8 hours at 48 kHz)
+                val delta = (raw - hwHeadLastRaw) and 0xFFFFFFFFL
+                if (delta < 0x80000000L) {
+                    hwHeadUnwrapped += delta
+                }
+                hwHeadLastRaw = raw
+            }
+            return hwHeadUnwrapped
         }
     }
 
     private fun ledLoop() {
         while (running.get()) {
-            var pkt: ByteArray?
+            var len: Int
             synchronized(ledLock) {
-                while (running.get() && pendingLedPkt == null) {
+                while (running.get() && pendingLedLen == 0) {
                     try {
                         ledLock.wait(250)
                     } catch (_: InterruptedException) {
                         break
                     }
                 }
-                pkt = pendingLedPkt
-                pendingLedPkt = null
+                len = pendingLedLen
+                if (len > 0) {
+                    val tmp = ledBufSend
+                    ledBufSend = ledBufWrite
+                    ledBufWrite = tmp
+                    pendingLedLen = 0
+                }
             }
-            val data = pkt ?: continue
+            if (len <= 0) continue
+            val data = ledBufSend
             val usbActive = usbTransport.isConnected
-            val sentUsb = usbActive && usbTransport.sendLedPacket(data)
+            val sentUsb = usbActive && usbTransport.sendLedPacket(data, len)
             val sentUdp = !usbActive &&
                 (System.currentTimeMillis() - udpTransport.lastPacketMs < 4000) &&
-                udpTransport.sendLedPacket(data)
+                udpTransport.sendLedPacket(data, len)
             ledSyncLabel = when {
                 sentUsb -> "LED: USB Sync"
                 sentUdp -> "LED: UDP Sync"
@@ -635,7 +675,7 @@ class AudioEngine(
                 track.write(writeSrc, 0, writeSrc.size)
             }
             audioSubmittedFrames = mirrorWriteFrame
-            val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            val head = readUnwrappedHead(track)
             audioPlaybackHeadFrames = head
             audioBufferLatencyMs = (((audioSubmittedFrames - head).coerceIn(0L, 48000L)) * 1000f) / OUT_RATE
         }
@@ -657,7 +697,7 @@ class AudioEngine(
                 activeSourceLabel = "MUSIC ASSISTANT (48kHz)"
 
                 val nowUs = System.nanoTime() / 1000L
-                val headNow = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                val headNow = readUnwrappedHead(track)
                 val queuedUs = (((audioSubmittedFrames - headNow).coerceIn(0L, 24000L)) * 1_000_000L) / OUT_RATE
                 val playSlotUs = nowUs + queuedUs + (if (avSyncMs < 0) abs(avSyncMs) * 1000L else 0L)
                 val blockUs = (blockFrames.toLong() * 1_000_000L) / OUT_RATE
@@ -787,7 +827,7 @@ class AudioEngine(
 
                     synchronized(ringLock) {
                         for (i in 0 until blockFrames) {
-                            if (ringFill < 2) {
+                            if (ringFill < 3) {
                                 if (primed) {
                                     primed = false
                                     fadeGain = 0f
@@ -799,16 +839,26 @@ class AudioEngine(
                                 continue
                             }
                             fadeGain = (fadeGain + (1f / 128f)).coerceAtMost(1f)
+                            val im1 = (ringRIdx - 1 + RING_FRAMES) and (RING_FRAMES - 1)
                             val i0 = ringRIdx
                             val i1 = (i0 + 1) and (RING_FRAMES - 1)
+                            val i2 = (i0 + 2) and (RING_FRAMES - 1)
                             val f = fracPos.toFloat()
-                            val l = (ringL[i0] + (ringL[i1] - ringL[i0]) * f) * fadeGain
-                            val r = (ringR[i0] + (ringR[i1] - ringR[i0]) * f) * fadeGain
+                            val l0 = ringL[im1]; val l1 = ringL[i0]; val l2 = ringL[i1]; val l3 = ringL[i2]
+                            val r0 = ringR[im1]; val r1 = ringR[i0]; val r2 = ringR[i1]; val r3 = ringR[i2]
+                            val lc1 = 0.5f * (l2 - l0)
+                            val lc2 = l0 - 2.5f * l1 + 2.0f * l2 - 0.5f * l3
+                            val lc3 = 0.5f * (l3 - l0) + 1.5f * (l1 - l2)
+                            val rc1 = 0.5f * (r2 - r0)
+                            val rc2 = r0 - 2.5f * r1 + 2.0f * r2 - 0.5f * r3
+                            val rc3 = 0.5f * (r3 - r0) + 1.5f * (r1 - r2)
+                            val l = (((lc3 * f + lc2) * f + lc1) * f + l1) * fadeGain
+                            val r = (((rc3 * f + rc2) * f + rc1) * f + r1) * fadeGain
                             outPcm[i * 2] = (l * 32767f).toInt().coerceIn(-32767, 32767).toShort()
                             outPcm[i * 2 + 1] = (r * 32767f).toInt().coerceIn(-32767, 32767).toShort()
 
                             fracPos += step
-                            while (fracPos >= 1.0 && ringFill > 1) {
+                            while (fracPos >= 1.0 && ringFill > 2) {
                                 fracPos -= 1.0
                                 ringRIdx = (ringRIdx + 1) and (RING_FRAMES - 1)
                                 ringFill--
@@ -923,13 +973,10 @@ class AudioEngine(
     private fun dspFeedLoop() {
         val blockFrames = 512
         val tapPcm = ShortArray(blockFrames * 2)
-        val normTapPcm = ShortArray(blockFrames * 2)
-        var hwHead = 0L
-        var prevRawHead = 0L
+        var lastHwHead = -1L
         var anchorHead = 0L
         var anchorNs = 0L
         var dspCursor = -1L
-        var hasHead = false
 
         while (running.get()) {
             val tr = activeTrack
@@ -943,18 +990,10 @@ class AudioEngine(
                 continue
             }
 
-            val raw = tr.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            val hwHead = readUnwrappedHead(tr)
             val nowNs = System.nanoTime()
-            if (!hasHead) {
-                hasHead = true
-                hwHead = raw
-                prevRawHead = raw
-                anchorHead = hwHead
-                anchorNs = nowNs
-            } else if (raw != prevRawHead) {
-                val delta = (raw - prevRawHead) and 0xFFFFFFFFL
-                hwHead = if (delta > 48000L) raw else hwHead + delta
-                prevRawHead = raw
+            if (hwHead != lastHwHead) {
+                lastHwHead = hwHead
                 anchorHead = hwHead
                 anchorNs = nowNs
             }
@@ -993,15 +1032,8 @@ class AudioEngine(
                 }
 
                 analyzer.pushStereoPcm16(tapPcm, blockFrames)
-                val agc = analyzer.agcMultiplier.coerceIn(0.65f, 2.4f)
-                if (agc in 0.96f..1.04f) {
-                    onPcmBlock?.invoke(tapPcm, blockFrames)
-                } else {
-                    for (k in normTapPcm.indices) {
-                        normTapPcm[k] = (tapPcm[k] * agc).toInt().coerceIn(-32767, 32767).toShort()
-                    }
-                    onPcmBlock?.invoke(normTapPcm, blockFrames)
-                }
+                // Pass unclipped raw PCM + agcMultiplier so projectM sculpts in float without prior int16 clipping
+                onPcmBlock?.invoke(tapPcm, blockFrames, analyzer.agcMultiplier.coerceIn(0.65f, 2.4f))
                 dspCursor += blockFrames
                 hops++
             }

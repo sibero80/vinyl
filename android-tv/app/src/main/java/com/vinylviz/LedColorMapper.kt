@@ -35,6 +35,8 @@ class LedColorMapper(initialLedCount: Int = 60) {
     private val tmpRgb = IntArray(3)
     private val kRgb = IntArray(3)
     private val mRgb = IntArray(3)
+    private val palScratch = FloatArray(3)
+    private val palScratch2 = FloatArray(3)
     private val screenRgb = FloatArray(16 * 9 * 3)
     @Volatile private var hasScreenRgb = false
 
@@ -131,10 +133,12 @@ class LedColorMapper(initialLedCount: Int = 60) {
         }
 
         val pat = patternIndex.coerceIn(0, PATTERN_NAMES.lastIndex)
-        val timbreShift = if (timbreColorEnabled) (metrics.centroid - 0.5f) * 0.14f else 0f
-        val overrideShift = if (timbreColorEnabled) (metrics.centroid - 0.5f) * 0.18f else 0f
+        val timbreShift = if (timbreColorEnabled) (metrics.centroid - 0.5f) * 0.14f + metrics.chordChange * 0.10f else metrics.chordChange * 0.08f
+        val overrideShift = if (timbreColorEnabled) (metrics.centroid - 0.5f) * 0.18f + metrics.chordChange * 0.12f else metrics.chordChange * 0.08f
         val shimmerDesat = if (timbreColorEnabled) metrics.flatness * 0.22f else 0f
         val bpmPulse = if (metrics.bpm > 1f) (1f - metrics.beatPhase) * 0.14f else 0f
+        val dropFlash = metrics.sectionDrop.coerceIn(0f, 1f)
+        val subB = metrics.subBass.coerceIn(0f, 1f)
         val idle = metrics.idleLevel.coerceIn(0f, 1f)
         val half = ledCount / 2f
         val midIdx = ledCount / 2
@@ -155,16 +159,16 @@ class LedColorMapper(initialLedCount: Int = 60) {
                 waterfallRgb[dst + 1] = waterfallRgb[src + 1] * 0.94f
                 waterfallRgb[dst + 2] = waterfallRgb[src + 2] * 0.94f
             }
-            val pulseE = (0.05f + metrics.kick * 0.90f + metrics.snare * 0.60f + metrics.bass * 0.30f).coerceIn(0f, 1f)
+            val pulseE = (0.05f + metrics.kick * 0.85f + metrics.snare * 0.55f + subB * 0.35f + dropFlash * 0.45f).coerceIn(0f, 1f)
             if (palette.useOverride) {
-                val t = ((metrics.chromaHue + 0.10f * sin(timeSec * 0.9f)) % 1f + 1f) % 1f
-                val prgb = ColorPalette.sampleRgb(palette, t)
-                tmpRgb[0] = (prgb[0] * pulseE * 255f).toInt()
-                tmpRgb[1] = (prgb[1] * pulseE * 255f).toInt()
-                tmpRgb[2] = (prgb[2] * pulseE * 255f).toInt()
+                val t = ((metrics.chromaHue + metrics.chordChange * 0.22f + 0.10f * sin(timeSec * 0.9f)) % 1f + 1f) % 1f
+                ColorPalette.sampleRgb(palette, t, palScratch)
+                tmpRgb[0] = (palScratch[0] * pulseE * 255f).toInt()
+                tmpRgb[1] = (palScratch[1] * pulseE * 255f).toInt()
+                tmpRgb[2] = (palScratch[2] * pulseE * 255f).toInt()
             } else {
-                val hue = baseHue + (if (timbreColorEnabled) metrics.chromaHue * 0.35f else 0f) + metrics.snare * 0.12f
-                fillHsvRgb(hue, (0.90f - metrics.kick * 0.25f).coerceIn(0.45f, 1f), pulseE, tmpRgb)
+                val hue = baseHue + (if (timbreColorEnabled) metrics.chromaHue * 0.35f else 0f) + metrics.chordChange * 0.18f + metrics.snare * 0.12f
+                fillHsvRgb(hue, (0.90f - metrics.kick * 0.25f - dropFlash * 0.30f).coerceIn(0.35f, 1f), pulseE, tmpRgb)
             }
             val c0 = (midIdx - 1).coerceAtLeast(0)
             val c1 = midIdx.coerceAtMost(ledCount - 1)
@@ -177,8 +181,8 @@ class LedColorMapper(initialLedCount: Int = 60) {
             for (i in 0 until ledCount) {
                 sparkleVal[i] *= 0.80f
             }
-            if (metrics.hihat > 0.28f || (pat == 2 && metrics.snare > 0.38f)) {
-                val nSparks = if (metrics.hihat > 0.55f) 4 else 2
+            if (metrics.hihat > 0.28f || (pat == 2 && metrics.snare > 0.38f) || dropFlash > 0.5f) {
+                val nSparks = if (dropFlash > 0.5f || metrics.hihat > 0.55f) 5 else 2
                 for (s in 0 until nSparks) {
                     sparkleVal[nextRandInt() % ledCount] = 1.0f
                 }
@@ -195,12 +199,12 @@ class LedColorMapper(initialLedCount: Int = 60) {
                     tmpRgb[2] = waterfallRgb[b + 2].toInt().coerceIn(0, 255)
                 }
                 2 -> {
-                    val washE = (0.10f + 0.65f * metrics.bass + 0.25f * metrics.hype).coerceIn(0.08f, 0.92f)
+                    val washE = (0.10f + 0.45f * metrics.bass + 0.30f * subB + 0.20f * metrics.hype + 0.35f * dropFlash).coerceIn(0.08f, 1.0f)
                     if (palette.useOverride) {
-                        val prgb = ColorPalette.sampleRgb(palette, (norm * 0.7f + overrideShift).coerceIn(0f, 1f))
-                        tmpRgb[0] = (prgb[0] * washE * 255f).toInt()
-                        tmpRgb[1] = (prgb[1] * washE * 255f).toInt()
-                        tmpRgb[2] = (prgb[2] * washE * 255f).toInt()
+                        ColorPalette.sampleRgb(palette, (norm * 0.7f + overrideShift).coerceIn(0f, 1f), palScratch)
+                        tmpRgb[0] = (palScratch[0] * washE * 255f).toInt()
+                        tmpRgb[1] = (palScratch[1] * washE * 255f).toInt()
+                        tmpRgb[2] = (palScratch[2] * washE * 255f).toInt()
                     } else {
                         fillHsvRgb(baseHue + timbreShift + norm * 0.12f, 0.88f, washE, tmpRgb)
                     }
@@ -225,10 +229,10 @@ class LedColorMapper(initialLedCount: Int = 60) {
                         else -> 0.04f
                     }
                     if (palette.useOverride) {
-                        val prgb = ColorPalette.sampleRgb(palette, pos.coerceIn(0f, 1f))
-                        tmpRgb[0] = (prgb[0] * bright * 255f).toInt()
-                        tmpRgb[1] = (prgb[1] * bright * 255f).toInt()
-                        tmpRgb[2] = (prgb[2] * bright * 255f).toInt()
+                        ColorPalette.sampleRgb(palette, pos.coerceIn(0f, 1f), palScratch)
+                        tmpRgb[0] = (palScratch[0] * bright * 255f).toInt()
+                        tmpRgb[1] = (palScratch[1] * bright * 255f).toInt()
+                        tmpRgb[2] = (palScratch[2] * bright * 255f).toInt()
                     } else {
                         val vuHue = when {
                             pos < 0.60f -> 0.34f // emerald green
@@ -240,15 +244,15 @@ class LedColorMapper(initialLedCount: Int = 60) {
                 }
                 4 -> {
                     val wave = sin(timeSec * 0.7f + norm * 2.2f)
-                    val bright = (0.22f + 0.38f * metrics.hype + 0.22f * bpmPulse + 0.12f * wave).coerceIn(0.10f, 1.0f)
-                    val t = (((metrics.chromaHue + 0.12f * wave) % 1f) + 1f) % 1f
+                    val bright = (0.20f + 0.35f * metrics.hype + 0.20f * bpmPulse + 0.15f * metrics.chordChange + 0.28f * dropFlash + 0.10f * wave).coerceIn(0.10f, 1.0f)
+                    val t = (((metrics.chromaHue + metrics.chordChange * 0.18f + 0.12f * wave) % 1f) + 1f) % 1f
                     if (palette.useOverride) {
-                        val prgb = ColorPalette.sampleRgb(palette, t)
-                        tmpRgb[0] = (prgb[0] * bright * 255f).toInt()
-                        tmpRgb[1] = (prgb[1] * bright * 255f).toInt()
-                        tmpRgb[2] = (prgb[2] * bright * 255f).toInt()
+                        ColorPalette.sampleRgb(palette, t, palScratch)
+                        tmpRgb[0] = (palScratch[0] * bright * 255f).toInt()
+                        tmpRgb[1] = (palScratch[1] * bright * 255f).toInt()
+                        tmpRgb[2] = (palScratch[2] * bright * 255f).toInt()
                     } else {
-                        fillHsvRgb(metrics.chromaHue + 0.08f * wave, (0.78f - shimmerDesat).coerceIn(0.4f, 0.95f), bright, tmpRgb)
+                        fillHsvRgb(metrics.chromaHue + metrics.chordChange * 0.14f + 0.08f * wave, (0.78f - shimmerDesat).coerceIn(0.35f, 0.95f), bright, tmpRgb)
                     }
                 }
                 5, 6 -> {
@@ -274,7 +278,7 @@ class LedColorMapper(initialLedCount: Int = 60) {
                             sb += b * wy
                             wTot += wy
                         }
-                        val beatBoost = 1.05f + 0.42f * metrics.kick + 0.30f * metrics.snare
+                        val beatBoost = 1.05f + 0.36f * metrics.kick + 0.28f * metrics.snare + 0.28f * dropFlash
                         var rr = (sr / wTot) * beatBoost
                         var gg = (sg / wTot) * beatBoost
                         var bb = (sb / wTot) * beatBoost
@@ -287,9 +291,9 @@ class LedColorMapper(initialLedCount: Int = 60) {
                         tmpRgb[1] = (gg * 255f).toInt().coerceIn(4, 255)
                         tmpRgb[2] = (bb * 255f).toInt().coerceIn(6, 255)
                     } else {
-                        // Melody + Stems: dark rest floor -> warm Kick center bloom + cyan-white Snare edge bursts + Pitch/Pan Melody comet
+                        // Melody + Stems: dark rest floor -> warm Kick/Sub center bloom + cyan-white Snare edge bursts + Pitch/Pan Melody comet
                         val edgeDist = max(0f, norm - 0.72f) / 0.28f
-                        val kickBloom = exp(-norm * (4.2f - 2.6f * metrics.kick)) * metrics.kick * 0.95f
+                        val kickBloom = exp(-norm * (4.2f - 2.6f * metrics.kick - 0.8f * subB)) * (metrics.kick * 0.90f + subB * 0.28f)
                         val snareEdge = edgeDist * edgeDist * metrics.snare * 0.95f
                         val melIdx = (metrics.melodyPan * 0.45f + 0.5f) * max(1, ledCount - 1)
                         val dMel = abs(i - melIdx) / max(2.2f, ledCount * (0.06f + 0.06f * metrics.melodyOnset))
@@ -302,17 +306,22 @@ class LedColorMapper(initialLedCount: Int = 60) {
                         var bb = rBase * 1.4f
 
                         if (palette.useOverride) {
-                            val kCol = ColorPalette.sampleRgb(palette, 0.10f)
-                            val mCol = ColorPalette.sampleRgb(palette, (0.45f + 0.55f * metrics.melodyPitch).coerceIn(0f, 1f))
-                            rr += kCol[0] * kickBloom + mCol[0] * melGlow + 0.80f * snareEdge + 0.25f * hiGlint
-                            gg += kCol[1] * kickBloom + mCol[1] * melGlow + 0.95f * snareEdge + 0.25f * hiGlint
-                            bb += kCol[2] * kickBloom + mCol[2] * melGlow + 1.00f * snareEdge + 0.30f * hiGlint
+                            ColorPalette.sampleRgb(palette, 0.10f, palScratch)
+                            ColorPalette.sampleRgb(palette, (0.45f + 0.55f * metrics.melodyPitch).coerceIn(0f, 1f), palScratch2)
+                            rr += palScratch[0] * kickBloom + palScratch2[0] * melGlow + 0.80f * snareEdge + 0.25f * hiGlint
+                            gg += palScratch[1] * kickBloom + palScratch2[1] * melGlow + 0.95f * snareEdge + 0.25f * hiGlint
+                            bb += palScratch[2] * kickBloom + palScratch2[2] * melGlow + 1.00f * snareEdge + 0.30f * hiGlint
                         } else {
-                            fillHsvRgb(baseHue, 0.90f, kickBloom.coerceIn(0f, 1f), kRgb)
+                            fillHsvRgb(baseHue + metrics.chordChange * 0.10f, 0.90f, kickBloom.coerceIn(0f, 1f), kRgb)
                             fillHsvRgb((0.58f + metrics.melodyPitch * 0.30f) % 1f, 0.85f, melGlow.coerceIn(0f, 1f), mRgb)
                             rr += kRgb[0] / 255f + mRgb[0] / 255f + 0.80f * snareEdge + 0.25f * hiGlint
                             gg += kRgb[1] / 255f + mRgb[1] / 255f + 0.95f * snareEdge + 0.25f * hiGlint
                             bb += kRgb[2] / 255f + mRgb[2] / 255f + 1.00f * snareEdge + 0.30f * hiGlint
+                        }
+                        if (dropFlash > 0.05f) {
+                            rr += dropFlash * 0.45f
+                            gg += dropFlash * 0.42f
+                            bb += dropFlash * 0.38f
                         }
                         tmpRgb[0] = (rr * 255f).toInt().coerceIn(0, 255)
                         tmpRgb[1] = (gg * 255f).toInt().coerceIn(0, 255)
@@ -321,17 +330,17 @@ class LedColorMapper(initialLedCount: Int = 60) {
                 }
                 else -> {
                     val bandIdx = (norm * 48f).toInt().coerceIn(0, 63)
-                    val energy = (bands64[bandIdx] * 0.8f + metrics.beat * 0.45f + bpmPulse).coerceIn(0f, 1f)
+                    val energy = (bands64[bandIdx] * 0.78f + metrics.beat * 0.42f + subB * 0.18f + bpmPulse + dropFlash * 0.35f).coerceIn(0f, 1f)
                     val valBright = (0.06f + energy * 0.94f).coerceIn(0f, 1f)
                     if (palette.useOverride) {
                         val waveT = (norm * 0.85f + 0.15f * sin(timeSec * 1.1f + i * 0.12f) + overrideShift).coerceIn(0f, 1f)
-                        val prgb = ColorPalette.sampleRgb(palette, waveT)
-                        tmpRgb[0] = (prgb[0] * valBright * 255f).toInt()
-                        tmpRgb[1] = (prgb[1] * valBright * 255f).toInt()
-                        tmpRgb[2] = (prgb[2] * valBright * 255f).toInt()
+                        ColorPalette.sampleRgb(palette, waveT, palScratch)
+                        tmpRgb[0] = (palScratch[0] * valBright * 255f).toInt()
+                        tmpRgb[1] = (palScratch[1] * valBright * 255f).toInt()
+                        tmpRgb[2] = (palScratch[2] * valBright * 255f).toInt()
                     } else {
                         val hue = (baseHue + timbreShift + norm * 0.28f + 0.08f * sin(timeSec * 0.9f + i * 0.1f))
-                        val sat = (0.85f - metrics.beat * 0.25f - shimmerDesat).coerceIn(0.35f, 1f)
+                        val sat = (0.85f - metrics.beat * 0.22f - dropFlash * 0.28f - shimmerDesat).coerceIn(0.32f, 1f)
                         fillHsvRgb(hue, sat, valBright, tmpRgb)
                     }
                 }

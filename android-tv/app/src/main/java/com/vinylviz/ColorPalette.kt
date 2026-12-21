@@ -77,22 +77,24 @@ object ColorPalette {
         ),
     )
 
-    fun sampleRgb(def: PaletteDef, tIn: Float): FloatArray {
+    fun sampleRgb(def: PaletteDef, tIn: Float, out: FloatArray) {
         val t = tIn.coerceIn(0f, 1f)
-        return if (t < 0.5f) {
+        if (t < 0.5f) {
             val u = t * 2f
-            floatArrayOf(
-                def.a[0] + (def.b[0] - def.a[0]) * u,
-                def.a[1] + (def.b[1] - def.a[1]) * u,
-                def.a[2] + (def.b[2] - def.a[2]) * u,
-            )
+            out[0] = def.a[0] + (def.b[0] - def.a[0]) * u
+            out[1] = def.a[1] + (def.b[1] - def.a[1]) * u
+            out[2] = def.a[2] + (def.b[2] - def.a[2]) * u
         } else {
             val u = (t - 0.5f) * 2f
-            floatArrayOf(
-                def.b[0] + (def.c[0] - def.b[0]) * u,
-                def.b[1] + (def.c[1] - def.b[1]) * u,
-                def.b[2] + (def.c[2] - def.b[2]) * u,
-            )
+            out[0] = def.b[0] + (def.c[0] - def.b[0]) * u
+            out[1] = def.b[1] + (def.c[1] - def.b[1]) * u
+            out[2] = def.b[2] + (def.c[2] - def.b[2]) * u
         }
+    }
+
+    fun sampleRgb(def: PaletteDef, tIn: Float): FloatArray {
+        val out = FloatArray(3)
+        sampleRgb(def, tIn, out)
+        return out
     }
 }

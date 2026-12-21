@@ -55,3 +55,7 @@ else()
         log
     )
 endif()
+
+add_library(vinylviz_dsp SHARED dsp_core.cpp dsp_jni.cpp)
+target_compile_options(vinylviz_dsp PRIVATE -O3 -fno-math-errno -fno-trapping-math -Wall -Wextra)
+target_link_libraries(vinylviz_dsp log)

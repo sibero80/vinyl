@@ -40,6 +40,7 @@ class VisualizerRenderer(
         const val NUM_PARTICLES = 4096
         private const val LINE_VERTS = 128
         private const val CRT_VERTS = 256
+        private const val OVERLAY_VBO_BYTES = 16384
         private const val HIST_ROWS = 128
         private const val MESH_COLS = 32
         private const val MESH_ROWS = 18
@@ -150,6 +151,7 @@ class VisualizerRenderer(
         val uMelody: Int,
         val uMelodyOrb: Int,
         val uRhythm: Int,
+        val uStruct: Int,
         val uWarpMode: Int,
         val uWarpZoom: Int,
         val uWarpParam: Int,
@@ -268,12 +270,19 @@ class VisualizerRenderer(
     private var quadVbo = 0
     private var meshVbo = 0
     private var meshIbo = 0
+    private var overlayVbo = 0
+    private var overlayVboOffset = 0
     private lateinit var lineBuf: FloatBuffer
     private val lineArr = FloatArray(LINE_VERTS * 2)
     private lateinit var overlayBuf: FloatBuffer
     private val overlayArr = FloatArray(256 * 2)
     private lateinit var crtLineBuf: FloatBuffer
     private val crtLineArr = FloatArray(CRT_VERTS * 3)
+    private val gGuidesScratch = FloatArray(16)
+    private val vuLinesScratch = FloatArray(16)
+    private val baseLinesScratch = FloatArray(20)
+    private val stemLinesScratch = FloatArray(16)
+    private val bgLinesScratch = FloatArray(8)
     private var audioTex = 0
     private val audioByteBuf = ByteBuffer.allocateDirect(AudioAnalyzer.TEX_WIDTH * AudioAnalyzer.TEX_HEIGHT)
     private var palTex = 0
@@ -327,7 +336,7 @@ class VisualizerRenderer(
     private var pendExtSec = -1f
     private var pendBufMs = 0f
     private var pendRawRms = 0f
-    private var pendMetrics = AudioAnalyzer.FrameMetrics(0f, 0f, 0f, 0f, 0f)
+    private val pendMetrics = AudioAnalyzer.FrameMetrics()
 
     private val tlKick = FloatArray(TL_LEN)
     private val tlSnare = FloatArray(TL_LEN)
@@ -339,7 +348,7 @@ class VisualizerRenderer(
     private val invalidateAttachment = intArrayOf(GLES30.GL_COLOR_ATTACHMENT0)
     private val invalidateDefaultColor = intArrayOf(GLES30.GL_COLOR)
 
-    private val presetLocs = ArrayList<PresetLocs>()
+    private val presetLocs = arrayOfNulls<PresetLocs>(PRESET_SHADERS.size)
     private val presetUsesFbFetch = BooleanArray(PRESET_SHADERS.size)
     private var blitProg = 0
     private var blitAPos = 0
@@ -374,6 +383,7 @@ class VisualizerRenderer(
     private var compUBeat = 0
     private var compUOnsets = 0
     private var compUMelody = 0
+    private var compUStruct = -1
 
     private var particleDrawProg = 0
     private var partAPosVel = 0
@@ -383,6 +393,7 @@ class VisualizerRenderer(
     private var partUBeat = 0
     private var partUOnsets = 0
     private var partUMelody = 0
+    private var partUStruct = -1
     private var partUPalA = 0
     private var partUPalB = 0
     private var partUPalC = 0
@@ -427,14 +438,39 @@ class VisualizerRenderer(
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         val initStartNs = System.nanoTime()
+        // Destroy any stale projectM handle BEFORE allocating fresh GL IDs in the new EGL context
+        // so projectm_destroy() never deletes newly created VBOs/textures/FBOs/shaders.
+        projectM?.onGlContextCreated(PM_FBO_W, PM_FBO_H)
+        GLES30.glBindVertexArray(0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+
+        // Reset stale GL object flags so EGL context recreation never calls glDelete* on dead IDs
+        fboAllocated = false
+        appliedQuality = -1
+        pmFbo = 0; pmTex = 0
+        avsFbo = 0; avsTex = 0
+        probeFbo = 0; probeTex = 0
+        probePboPrimed = false
+        probeInitialized = false
+        blitChecked = false
+        lastDrawnPreset = -1
+        lastLutPreset = -1
+        overlayVboOffset = 0
+        for (i in presetLocs.indices) presetLocs[i] = null
+
         val verts = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
         val quadBuf = ByteBuffer.allocateDirect(verts.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         quadBuf.put(verts).position(0)
-        val vboArr = IntArray(3)
-        GLES30.glGenBuffers(3, vboArr, 0)
+        val vboArr = IntArray(4)
+        GLES30.glGenBuffers(4, vboArr, 0)
         quadVbo = vboArr[0]
         meshVbo = vboArr[1]
         meshIbo = vboArr[2]
+        overlayVbo = vboArr[3]
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, overlayVbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, OVERLAY_VBO_BYTES, null, GLES30.GL_STREAM_DRAW)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVbo)
         GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, verts.size * 4, quadBuf, GLES30.GL_STATIC_DRAW)
 
@@ -487,7 +523,6 @@ class VisualizerRenderer(
 
         val glVer = GLES30.glGetString(GLES30.GL_VERSION) ?: ""
         val glRend = GLES30.glGetString(GLES30.GL_RENDERER) ?: ""
-        val glExt = GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: ""
         glVersionStr = glVer
         glRendererStr = glRend
         supportsCompute = glVer.contains("3.1") || glVer.contains("3.2")
@@ -567,67 +602,52 @@ class VisualizerRenderer(
         crtLineABright = GLES30.glGetAttribLocation(crtLineProg, "aBright")
         crtLineUCol = GLES30.glGetUniformLocation(crtLineProg, "uColor")
 
-        // Validated on Chromecast Mali-G31: GL_EXT_shader_framebuffer_fetch compiles cleanly
-        // but regresses Preset #14 at 1080p (49.3 -> 45.2 fps) vs RGB565 ping-pong, so keep disabled.
-        val hasExtFbFetch = false && glExt.contains("GL_EXT_shader_framebuffer_fetch")
+        // Lazy GLSL compilation: compile only the active preset on startup for fast cold boot
         fbFetchActive = false
-        presetLocs.clear()
-        for (i in PRESET_SHADERS.indices) {
-            var src = PRESET_SHADERS[i]
-            var p = 0
-            presetUsesFbFetch[i] = false
-            if (hasExtFbFetch && (i == 5 || i == 13)) {
-                val fetchSrc = buildFbFetchShader(src)
-                if (fetchSrc != null) {
-                    try {
-                        p = linkProgram(VS_WARP, fetchSrc)
-                        presetUsesFbFetch[i] = true
-                        fbFetchActive = true
-                    } catch (e: Exception) {
-                        Log.w("VinylViz", "GL_EXT_shader_framebuffer_fetch fallback on preset $i: ${e.message}")
-                        p = 0
-                    }
-                }
-            }
-            if (p == 0) {
-                p = linkProgram(VS_WARP, src)
-            }
-            presetLocs.add(
-                PresetLocs(
-                    prog = p,
-                    aPos = GLES30.glGetAttribLocation(p, "aPos"),
-                    uAudio = GLES30.glGetUniformLocation(p, "uAudio"),
-                    uPrev = GLES30.glGetUniformLocation(p, "uPrev"),
-                    uPalTex = GLES30.glGetUniformLocation(p, "uPalTex"),
-                    uSpecHist = GLES30.glGetUniformLocation(p, "uSpecHist"),
-                    uRes = GLES30.glGetUniformLocation(p, "uRes"),
-                    uTime = GLES30.glGetUniformLocation(p, "uTime"),
-                    uBass = GLES30.glGetUniformLocation(p, "uBass"),
-                    uMid = GLES30.glGetUniformLocation(p, "uMid"),
-                    uHigh = GLES30.glGetUniformLocation(p, "uHigh"),
-                    uBeat = GLES30.glGetUniformLocation(p, "uBeat"),
-                    uPalMix = GLES30.glGetUniformLocation(p, "uPalMix"),
-                    uHistRow = GLES30.glGetUniformLocation(p, "uHistRow"),
-                    uVuData = GLES30.glGetUniformLocation(p, "uVuData"),
-                    uOnsets = GLES30.glGetUniformLocation(p, "uOnsets"),
-                    uMood = GLES30.glGetUniformLocation(p, "uMood"),
-                    uMelody = GLES30.glGetUniformLocation(p, "uMelody"),
-                    uMelodyOrb = GLES30.glGetUniformLocation(p, "uMelodyOrb"),
-                    uRhythm = GLES30.glGetUniformLocation(p, "uRhythm"),
-                    uWarpMode = GLES30.glGetUniformLocation(p, "uWarpMode"),
-                    uWarpZoom = GLES30.glGetUniformLocation(p, "uWarpZoom"),
-                    uWarpParam = GLES30.glGetUniformLocation(p, "uWarpParam"),
-                    uWmpCfg = GLES30.glGetUniformLocation(p, "uWmpCfg"),
-                    uWmpCfg2 = GLES30.glGetUniformLocation(p, "uWmpCfg2"),
-                )
-            )
-        }
+        for (i in presetUsesFbFetch.indices) presetUsesFbFetch[i] = false
+        val initIdx = presetIndex.mod(PRESET_NAMES.size).coerceIn(0, PRESET_SHADERS.lastIndex)
+        ensurePresetCompiled(initIdx)
 
         if (supportsCompute) {
             initComputeParticles()
         }
-        projectM?.initOnGlThread(activeFboWidth, activeFboHeight)
         shaderInitMs = ((System.nanoTime() - initStartNs) / 1_000_000L).toInt()
+    }
+
+    private fun ensurePresetCompiled(shaderIdx: Int): PresetLocs {
+        val existing = presetLocs[shaderIdx]
+        if (existing != null) return existing
+        val p = linkProgram(VS_WARP, PRESET_SHADERS[shaderIdx])
+        val locs = PresetLocs(
+            prog = p,
+            aPos = GLES30.glGetAttribLocation(p, "aPos"),
+            uAudio = GLES30.glGetUniformLocation(p, "uAudio"),
+            uPrev = GLES30.glGetUniformLocation(p, "uPrev"),
+            uPalTex = GLES30.glGetUniformLocation(p, "uPalTex"),
+            uSpecHist = GLES30.glGetUniformLocation(p, "uSpecHist"),
+            uRes = GLES30.glGetUniformLocation(p, "uRes"),
+            uTime = GLES30.glGetUniformLocation(p, "uTime"),
+            uBass = GLES30.glGetUniformLocation(p, "uBass"),
+            uMid = GLES30.glGetUniformLocation(p, "uMid"),
+            uHigh = GLES30.glGetUniformLocation(p, "uHigh"),
+            uBeat = GLES30.glGetUniformLocation(p, "uBeat"),
+            uPalMix = GLES30.glGetUniformLocation(p, "uPalMix"),
+            uHistRow = GLES30.glGetUniformLocation(p, "uHistRow"),
+            uVuData = GLES30.glGetUniformLocation(p, "uVuData"),
+            uOnsets = GLES30.glGetUniformLocation(p, "uOnsets"),
+            uMood = GLES30.glGetUniformLocation(p, "uMood"),
+            uMelody = GLES30.glGetUniformLocation(p, "uMelody"),
+            uMelodyOrb = GLES30.glGetUniformLocation(p, "uMelodyOrb"),
+            uRhythm = GLES30.glGetUniformLocation(p, "uRhythm"),
+            uStruct = GLES30.glGetUniformLocation(p, "uStruct"),
+            uWarpMode = GLES30.glGetUniformLocation(p, "uWarpMode"),
+            uWarpZoom = GLES30.glGetUniformLocation(p, "uWarpZoom"),
+            uWarpParam = GLES30.glGetUniformLocation(p, "uWarpParam"),
+            uWmpCfg = GLES30.glGetUniformLocation(p, "uWmpCfg"),
+            uWmpCfg2 = GLES30.glGetUniformLocation(p, "uWmpCfg2"),
+        )
+        presetLocs[shaderIdx] = locs
+        return locs
     }
 
     private fun setupAvsFbo() {
@@ -680,16 +700,6 @@ class VisualizerRenderer(
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-
-        GLES30.glGenBuffers(2, probePbo, 0)
-        val byteCount = PROBE_W * PROBE_H * 4
-        for (i in 0..1) {
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, probePbo[i])
-            GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, byteCount, null, GLES30.GL_STREAM_READ)
-        }
-        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
-        probePboIdx = 0
-        probePboPrimed = false
     }
 
     private fun setupProbeFbo() {
@@ -816,6 +826,7 @@ class VisualizerRenderer(
             compUBeat = GLES30.glGetUniformLocation(p, "uBeat")
             compUOnsets = GLES30.glGetUniformLocation(p, "uOnsets")
             compUMelody = GLES30.glGetUniformLocation(p, "uMelody")
+            compUStruct = GLES30.glGetUniformLocation(p, "uStruct")
 
             particleDrawProg = linkProgram(VS_PARTICLE, FS_PARTICLE)
             partAPosVel = GLES30.glGetAttribLocation(particleDrawProg, "aPosVel")
@@ -825,6 +836,7 @@ class VisualizerRenderer(
             partUBeat = GLES30.glGetUniformLocation(particleDrawProg, "uBeat")
             partUOnsets = GLES30.glGetUniformLocation(particleDrawProg, "uOnsets")
             partUMelody = GLES30.glGetUniformLocation(particleDrawProg, "uMelody")
+            partUStruct = GLES30.glGetUniformLocation(particleDrawProg, "uStruct")
             partUPalA = GLES30.glGetUniformLocation(particleDrawProg, "uPalA")
             partUPalB = GLES30.glGetUniformLocation(particleDrawProg, "uPalB")
             partUPalC = GLES30.glGetUniformLocation(particleDrawProg, "uPalC")
@@ -873,6 +885,12 @@ class VisualizerRenderer(
         val frameNs = System.nanoTime()
         val dtSec = ((frameNs - prevFrameNs) / 1e9f).coerceIn(0.001f, 0.05f)
         prevFrameNs = frameNs
+        overlayVboOffset = 0
+        if (overlayVbo != 0) {
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, overlayVbo)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, OVERLAY_VBO_BYTES, null, GLES30.GL_STREAM_DRAW)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        }
 
         if (desiredQuality != appliedQuality) {
             setupFbosForQuality(desiredQuality)
@@ -906,7 +924,8 @@ class VisualizerRenderer(
         }
 
         val t0Ns = System.nanoTime()
-        val snap = engine.analyzer.latestSnapshot()
+        val snap = engine.analyzer.acquireSnapshot()
+        try {
         val metrics = snap.metrics
         val texBytes = snap.textureBytes
 
@@ -921,7 +940,9 @@ class VisualizerRenderer(
                 lastCyclePreset = presetIndex
             }
             val elapsedMs = nowMs - lastCycleMs
-            val beatReady = (elapsedMs >= 18_000L && (metrics.kick > 0.55f || metrics.beat > 0.68f)) ||
+            val beatReady = (elapsedMs >= 16_000L && metrics.sectionDrop > 0.45f) ||
+                (elapsedMs >= 16_000L && metrics.downbeat > 0.50f && metrics.chordChange > 0.30f) ||
+                (elapsedMs >= 18_000L && (metrics.kick > 0.55f || metrics.beat > 0.68f)) ||
                 (elapsedMs >= 20_000L && metrics.rms < 0.05f) ||
                 elapsedMs >= 26_000L
             val shouldAdvance = when (autoCycleMode) {
@@ -930,7 +951,8 @@ class VisualizerRenderer(
             }
             if (shouldAdvance) {
                 val hardDrop = (autoCycleMode == 1 || autoCycleMode == 3) &&
-                    ((metrics.downbeat > 0.45f && metrics.kick > 0.45f) ||
+                    (metrics.sectionDrop > 0.45f ||
+                        (metrics.downbeat > 0.45f && metrics.kick > 0.45f) ||
                         (metrics.kick > 0.72f && metrics.hype > 0.55f))
                 if (autoCycleMode == 3 && favoritePresets.isNotEmpty()) {
                     val sorted = favoritePresets.filter { it in PRESET_NAMES.indices }.sorted()
@@ -1109,13 +1131,13 @@ class VisualizerRenderer(
         }
 
         if (activePreset == PROJECTM_PRESET_INDEX && projectM != null && ProjectMBridge.nativeLoaded) {
+            // Keep pmSpeed in [0.78, 1.45] so libprojectM's internal Loudness average stays crisp on kicks
             val pmSpeed = if (timeScale <= 0.001f) 1.0 else (
-                0.55 + timeScale * (
-                    metrics.kick * 1.15 + metrics.snare * 0.65 +
-                        metrics.downbeat * 0.50 + metrics.vocalLevel * 0.30 +
-                        metrics.hype * 0.25
+                0.86 + timeScale * (
+                    metrics.kick * 0.24 + metrics.downbeat * 0.14 +
+                        metrics.sectionDrop * 0.26 + metrics.vocalLevel * 0.10
                     )
-                ).coerceIn(0.45, 2.35) * (1.0 - 0.55 * metrics.idleLevel)
+                ).coerceIn(0.78, 1.45) * (1.0 - 0.18 * metrics.idleLevel)
             pmTimeSec += dtSec.toDouble() * pmSpeed
 
             projectM.syncParams(
@@ -1130,8 +1152,8 @@ class VisualizerRenderer(
                 maxOf(metrics.melodyOnset, metrics.vocalOnset),
                 maxOf(metrics.melodyStrength, metrics.vocalLevel),
             )
-            val pmZoom = if (isBenchmarking) 1f else (1f + metrics.kick * 0.016f + metrics.downbeat * 0.008f).coerceIn(1f, 1.028f)
-            val pmLift = if (isBenchmarking) 0f else (metrics.vocalLevel * 0.07f + metrics.kick * 0.04f).coerceIn(0f, 0.12f)
+            val pmZoom = if (isBenchmarking) 1f else (1f + metrics.kick * 0.016f + metrics.downbeat * 0.008f + metrics.sectionDrop * 0.014f).coerceIn(1f, 1.036f)
+            val pmLift = if (isBenchmarking) 0f else (metrics.vocalLevel * 0.07f + metrics.kick * 0.04f + metrics.sectionDrop * 0.06f).coerceIn(0f, 0.16f)
             val needProbe = tracePendingFile != null || isTracing || overlayMode == 5
             val needCompose = smoothMix > 0.001f || ambientDim < 0.998f || (timbreColorEnabled && !isBenchmarking) || pmZoom > 1.0005f || pmLift > 0.001f
             if (screenW <= PM_FBO_W && !needCompose && overlayMode == 0 && !needProbe && !needAmbilight) {
@@ -1171,7 +1193,7 @@ class VisualizerRenderer(
         }
 
         val shaderIdx = if (activePreset >= PRESET_SHADERS.size) 9 else activePreset
-        val locs = presetLocs[shaderIdx]
+        val locs = ensurePresetCompiled(shaderIdx)
         val inPlace = presetUsesFbFetch[shaderIdx]
         val targetFbo = if (inPlace) fboIds[src] else fboIds[dst]
         val targetTex = if (inPlace) fboTex[src] else fboTex[dst]
@@ -1211,6 +1233,7 @@ class VisualizerRenderer(
         if (locs.uMelody >= 0) GLES30.glUniform4f(locs.uMelody, metrics.melodyPitch, metrics.melodyStrength, metrics.melodyOnset, metrics.melodyPan)
         if (locs.uMelodyOrb >= 0) GLES30.glUniform1f(locs.uMelodyOrb, if (melodyOrbEnabled) 1f else 0f)
         if (locs.uRhythm >= 0) GLES30.glUniform4f(locs.uRhythm, metrics.beatPhase, metrics.downbeat, metrics.vocalLevel, metrics.vocalOnset)
+        if (locs.uStruct >= 0) GLES30.glUniform4f(locs.uStruct, metrics.subBass, metrics.chordChange, metrics.sectionDrop, metrics.melodyVelocity)
         if (locs.uWmpCfg >= 0) {
             val wp = WMP_SUITE_PRESETS[wmpIdx]
             GLES30.glUniform4f(locs.uWmpCfg, wp.shift.toFloat(), wp.draw.toFloat(), wp.decay, wp.seed)
@@ -1262,7 +1285,11 @@ class VisualizerRenderer(
         GLES30.glUniform1f(locs.uWarpZoom, warpZoom)
         GLES30.glUniform1f(locs.uWarpParam, warpParam)
 
-        drawWarpMesh(locs.aPos)
+        if (warpMode == 5) {
+            drawQuad(locs.aPos)
+        } else {
+            drawWarpMesh(locs.aPos)
+        }
 
         if (activePreset == 14 && supportsCompute && particleSsbo != 0) {
             dispatchComputeGalaxy(tSec, simDtSec, metrics)
@@ -1301,6 +1328,9 @@ class VisualizerRenderer(
         tPass2SumNs += (t3Ns - t2Ns)
         tOvSumNs += (t4Ns - t3Ns)
         cpuSumNs += (t4Ns - frameNs)
+        } finally {
+            engine.analyzer.releaseSnapshot(snap)
+        }
     }
 
     private fun dispatchComputeGalaxy(tSec: Float, dtSec: Float, metrics: AudioAnalyzer.FrameMetrics) {
@@ -1316,6 +1346,7 @@ class VisualizerRenderer(
         GLES30.glUniform1f(compUBeat, metrics.beat)
         if (compUOnsets >= 0) GLES30.glUniform4f(compUOnsets, metrics.kick, metrics.snare, metrics.hihat, metrics.corr)
         if (compUMelody >= 0) GLES30.glUniform4f(compUMelody, metrics.melodyPitch, metrics.melodyStrength, metrics.melodyOnset, metrics.melodyPan)
+        if (compUStruct >= 0) GLES30.glUniform4f(compUStruct, metrics.subBass, metrics.chordChange, metrics.sectionDrop, metrics.melodyVelocity)
         GLES31.glDispatchCompute(NUM_PARTICLES / 64, 1, 1)
         GLES31.glMemoryBarrier(GLES31.GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT or GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
         GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, 0)
@@ -1337,6 +1368,7 @@ class VisualizerRenderer(
         GLES30.glUniform1f(partUBeat, metrics.beat)
         if (partUOnsets >= 0) GLES30.glUniform4f(partUOnsets, metrics.kick, metrics.snare, metrics.hihat, metrics.corr)
         if (partUMelody >= 0) GLES30.glUniform4f(partUMelody, metrics.melodyPitch, metrics.melodyStrength, metrics.melodyOnset, metrics.melodyPan)
+        if (partUStruct >= 0) GLES30.glUniform4f(partUStruct, metrics.subBass, metrics.chordChange, metrics.sectionDrop, metrics.melodyVelocity)
         GLES30.glUniform3f(partUPalA, pal.a[0], pal.a[1], pal.a[2])
         GLES30.glUniform3f(partUPalB, pal.b[0], pal.b[1], pal.b[2])
         GLES30.glUniform3f(partUPalC, pal.c[0], pal.c[1], pal.c[2])
@@ -1428,8 +1460,10 @@ class VisualizerRenderer(
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
         GLES30.glUseProgram(lineProg)
 
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, overlayVbo)
+        val off = uploadToOverlayVbo(lineBuf, count * 2 * 4)
         GLES30.glEnableVertexAttribArray(lineAPos)
-        GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, lineBuf)
+        GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, off)
 
         val glowRgb = if (pal.useOverride) pal.b else if (preset == 5 || preset == 17) floatArrayOf(0.06f, 0.92f, 0.45f) else floatArrayOf(0.35f, 0.72f, 1.0f)
         val coreRgb = if (pal.useOverride) pal.c else if (preset == 5 || preset == 17) floatArrayOf(0.65f, 1.0f, 0.85f) else floatArrayOf(1.0f, 0.85f, 0.98f)
@@ -1449,7 +1483,19 @@ class VisualizerRenderer(
         GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, count)
 
         GLES30.glDisableVertexAttribArray(lineAPos)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    private fun uploadToOverlayVbo(buf: FloatBuffer, byteCount: Int): Int {
+        if (overlayVboOffset + byteCount > OVERLAY_VBO_BYTES) {
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, OVERLAY_VBO_BYTES, null, GLES30.GL_STREAM_DRAW)
+            overlayVboOffset = 0
+        }
+        val off = overlayVboOffset
+        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, off, byteCount, buf)
+        overlayVboOffset += (byteCount + 15) and 15.inv()
+        return off
     }
 
     private fun drawCrtVectorBeam(
@@ -1486,12 +1532,12 @@ class VisualizerRenderer(
         GLES30.glUseProgram(crtLineProg)
 
         val stride = 3 * 4
-        crtLineBuf.position(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, overlayVbo)
+        val off = uploadToOverlayVbo(crtLineBuf, CRT_VERTS * stride)
         GLES30.glEnableVertexAttribArray(crtLineAPos)
-        GLES30.glVertexAttribPointer(crtLineAPos, 2, GLES30.GL_FLOAT, false, stride, crtLineBuf)
-        crtLineBuf.position(2)
+        GLES30.glVertexAttribPointer(crtLineAPos, 2, GLES30.GL_FLOAT, false, stride, off)
         GLES30.glEnableVertexAttribArray(crtLineABright)
-        GLES30.glVertexAttribPointer(crtLineABright, 1, GLES30.GL_FLOAT, false, stride, crtLineBuf)
+        GLES30.glVertexAttribPointer(crtLineABright, 1, GLES30.GL_FLOAT, false, stride, off + 8)
 
         val glowRgb = if (pal.useOverride) pal.b else floatArrayOf(0.12f, 0.98f, 0.44f)
         val coreRgb = if (pal.useOverride) pal.c else floatArrayOf(0.84f, 1.0f, 0.90f)
@@ -1507,6 +1553,7 @@ class VisualizerRenderer(
 
         GLES30.glDisableVertexAttribArray(crtLineAPos)
         GLES30.glDisableVertexAttribArray(crtLineABright)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         GLES30.glDisable(GLES30.GL_BLEND)
     }
 
@@ -1526,6 +1573,14 @@ class VisualizerRenderer(
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
         GLES30.glUseProgram(lineProg)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, overlayVbo)
+        GLES30.glEnableVertexAttribArray(lineAPos)
+
+        fun uploadOverlay(floats: Int) {
+            overlayBuf.position(0)
+            val off = uploadToOverlayVbo(overlayBuf, floats * 4)
+            GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, off)
+        }
 
         when (mode) {
             1 -> { // Triggered Scope across lower third
@@ -1540,9 +1595,7 @@ class VisualizerRenderer(
                 }
                 overlayBuf.clear()
                 overlayBuf.put(overlayArr, 0, count * 2)
-                overlayBuf.position(0)
-                GLES30.glEnableVertexAttribArray(lineAPos)
-                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                uploadOverlay(count * 2)
 
                 GLES30.glLineWidth(5.5f)
                 GLES30.glUniform4f(lineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.45f * ambientDim)
@@ -1564,9 +1617,7 @@ class VisualizerRenderer(
                 }
                 overlayBuf.clear()
                 overlayBuf.put(overlayArr, 0, bars * 4)
-                overlayBuf.position(0)
-                GLES30.glEnableVertexAttribArray(lineAPos)
-                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                uploadOverlay(bars * 4)
 
                 GLES30.glLineWidth(6.0f)
                 GLES30.glUniform4f(lineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.48f * ambientDim)
@@ -1577,21 +1628,17 @@ class VisualizerRenderer(
                 GLES30.glDrawArrays(GLES30.GL_LINES, 0, bars * 2)
             }
             3 -> { // Corner Mid-Side Goniometer + Stereo VU bars (bottom-right)
-                // Crosshair + VU rail guides (8 verts = 4 lines)
                 val cx = 0.66f
                 val cy = -0.68f
                 val rad = 0.19f
-                val gGuides = floatArrayOf(
-                    cx - rad * aspect, cy - rad, cx + rad * aspect, cy + rad,
-                    cx - rad * aspect, cy + rad, cx + rad * aspect, cy - rad,
-                    0.87f, -0.88f, 0.87f, -0.48f,
-                    0.91f, -0.88f, 0.91f, -0.48f,
-                )
+                val gGuides = gGuidesScratch
+                gGuides[0] = cx - rad * aspect; gGuides[1] = cy - rad; gGuides[2] = cx + rad * aspect; gGuides[3] = cy + rad
+                gGuides[4] = cx - rad * aspect; gGuides[5] = cy + rad; gGuides[6] = cx + rad * aspect; gGuides[7] = cy - rad
+                gGuides[8] = 0.87f; gGuides[9] = -0.88f; gGuides[10] = 0.87f; gGuides[11] = -0.48f
+                gGuides[12] = 0.91f; gGuides[13] = -0.88f; gGuides[14] = 0.91f; gGuides[15] = -0.48f
                 overlayBuf.clear()
                 overlayBuf.put(gGuides, 0, gGuides.size)
-                overlayBuf.position(0)
-                GLES30.glEnableVertexAttribArray(lineAPos)
-                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                uploadOverlay(gGuides.size)
                 GLES30.glLineWidth(1.2f)
                 GLES30.glUniform4f(lineUCol, 0.35f, 0.55f, 0.72f, 0.35f * ambientDim)
                 GLES30.glDrawArrays(GLES30.GL_LINES, 0, 8)
@@ -1609,8 +1656,7 @@ class VisualizerRenderer(
                 }
                 overlayBuf.clear()
                 overlayBuf.put(overlayArr, 0, gCount * 2)
-                overlayBuf.position(0)
-                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                uploadOverlay(gCount * 2)
 
                 GLES30.glLineWidth(3.8f)
                 GLES30.glUniform4f(lineUCol, glowRgb[0] * pulse, glowRgb[1] * pulse, glowRgb[2] * pulse, 0.50f * ambientDim)
@@ -1625,33 +1671,28 @@ class VisualizerRenderer(
                 val hR = (metrics.rmsR * 1.35f).coerceIn(0.02f, 1f) * 0.40f
                 val pL = metrics.peakL.coerceIn(0f, 1f) * 0.40f
                 val pR = metrics.peakR.coerceIn(0f, 1f) * 0.40f
-                val vuLines = floatArrayOf(
-                    0.87f, -0.88f, 0.87f, -0.88f + hL,
-                    0.91f, -0.88f, 0.91f, -0.88f + hR,
-                    0.858f, -0.88f + pL, 0.882f, -0.88f + pL,
-                    0.898f, -0.88f + pR, 0.922f, -0.88f + pR,
-                )
+                val vuLines = vuLinesScratch
+                vuLines[0] = 0.87f; vuLines[1] = -0.88f; vuLines[2] = 0.87f; vuLines[3] = -0.88f + hL
+                vuLines[4] = 0.91f; vuLines[5] = -0.88f; vuLines[6] = 0.91f; vuLines[7] = -0.88f + hR
+                vuLines[8] = 0.858f; vuLines[9] = -0.88f + pL; vuLines[10] = 0.882f; vuLines[11] = -0.88f + pL
+                vuLines[12] = 0.898f; vuLines[13] = -0.88f + pR; vuLines[14] = 0.922f; vuLines[15] = -0.88f + pR
                 overlayBuf.clear()
                 overlayBuf.put(vuLines, 0, vuLines.size)
-                overlayBuf.position(0)
-                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                uploadOverlay(vuLines.size)
                 GLES30.glLineWidth(5.0f)
                 GLES30.glUniform4f(lineUCol, glowRgb[0], glowRgb[1], glowRgb[2], 0.92f * ambientDim)
                 GLES30.glDrawArrays(GLES30.GL_LINES, 0, 8)
             }
             4 -> { // Melody Pitch Contour Ribbon + 4 crisp Stem Pulse Bars (Kick / Snare / Hat / Melody)
-                val baseLines = floatArrayOf(
-                    -0.88f, -0.90f, 0.52f, -0.90f,
-                    0.62f, -0.90f, 0.62f, -0.54f,
-                    0.70f, -0.90f, 0.70f, -0.54f,
-                    0.78f, -0.90f, 0.78f, -0.54f,
-                    0.86f, -0.90f, 0.86f, -0.54f,
-                )
+                val baseLines = baseLinesScratch
+                baseLines[0] = -0.88f; baseLines[1] = -0.90f; baseLines[2] = 0.52f; baseLines[3] = -0.90f
+                baseLines[4] = 0.62f; baseLines[5] = -0.90f; baseLines[6] = 0.62f; baseLines[7] = -0.54f
+                baseLines[8] = 0.70f; baseLines[9] = -0.90f; baseLines[10] = 0.70f; baseLines[11] = -0.54f
+                baseLines[12] = 0.78f; baseLines[13] = -0.90f; baseLines[14] = 0.78f; baseLines[15] = -0.54f
+                baseLines[16] = 0.86f; baseLines[17] = -0.90f; baseLines[18] = 0.86f; baseLines[19] = -0.54f
                 overlayBuf.clear()
                 overlayBuf.put(baseLines, 0, baseLines.size)
-                overlayBuf.position(0)
-                GLES30.glEnableVertexAttribArray(lineAPos)
-                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                uploadOverlay(baseLines.size)
                 GLES30.glLineWidth(1.4f)
                 GLES30.glUniform4f(lineUCol, 0.35f, 0.55f, 0.72f, 0.32f * ambientDim)
                 GLES30.glDrawArrays(GLES30.GL_LINES, 0, 10)
@@ -1668,8 +1709,7 @@ class VisualizerRenderer(
                 }
                 overlayBuf.clear()
                 overlayBuf.put(overlayArr, 0, mCount * 2)
-                overlayBuf.position(0)
-                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                uploadOverlay(mCount * 2)
 
                 val melBoost = (0.65f + 0.65f * metrics.melodyOnset) * ambientDim
                 GLES30.glLineWidth(5.5f)
@@ -1685,30 +1725,25 @@ class VisualizerRenderer(
                 val hSnare = (metrics.snare * 0.36f).coerceIn(0.015f, 0.36f)
                 val hHat = (metrics.hihat * 0.36f).coerceIn(0.015f, 0.36f)
                 val hMel = (metrics.melodyStrength * 0.36f).coerceIn(0.015f, 0.36f)
-                val stemLines = floatArrayOf(
-                    0.62f, -0.90f, 0.62f, -0.90f + hKick,
-                    0.70f, -0.90f, 0.70f, -0.90f + hSnare,
-                    0.78f, -0.90f, 0.78f, -0.90f + hHat,
-                    0.86f, -0.90f, 0.86f, -0.90f + hMel,
-                )
+                val stemLines = stemLinesScratch
+                stemLines[0] = 0.62f; stemLines[1] = -0.90f; stemLines[2] = 0.62f; stemLines[3] = -0.90f + hKick
+                stemLines[4] = 0.70f; stemLines[5] = -0.90f; stemLines[6] = 0.70f; stemLines[7] = -0.90f + hSnare
+                stemLines[8] = 0.78f; stemLines[9] = -0.90f; stemLines[10] = 0.78f; stemLines[11] = -0.90f + hHat
+                stemLines[12] = 0.86f; stemLines[13] = -0.90f; stemLines[14] = 0.86f; stemLines[15] = -0.90f + hMel
                 overlayBuf.clear()
                 overlayBuf.put(stemLines, 0, stemLines.size)
-                overlayBuf.position(0)
-                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                uploadOverlay(stemLines.size)
                 GLES30.glLineWidth(7.5f)
                 GLES30.glUniform4f(lineUCol, coreRgb[0], coreRgb[1], coreRgb[2], 0.92f * ambientDim)
                 GLES30.glDrawArrays(GLES30.GL_LINES, 0, 8)
             }
             5 -> { // Live Sync Timeline Debug: 3s scrolling Kick (Red), Snare (Cyan), Melody Pitch (Gold), Rendered Motion (White)
-                val bgLines = floatArrayOf(
-                    -0.90f, -0.92f, 0.90f, -0.92f,
-                    -0.90f, -0.66f, 0.90f, -0.66f,
-                )
+                val bgLines = bgLinesScratch
+                bgLines[0] = -0.90f; bgLines[1] = -0.92f; bgLines[2] = 0.90f; bgLines[3] = -0.92f
+                bgLines[4] = -0.90f; bgLines[5] = -0.66f; bgLines[6] = 0.90f; bgLines[7] = -0.66f
                 overlayBuf.clear()
-                overlayBuf.put(bgLines, 0, 4)
-                overlayBuf.position(0)
-                GLES30.glEnableVertexAttribArray(lineAPos)
-                GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                overlayBuf.put(bgLines, 0, 8)
+                uploadOverlay(8)
                 GLES30.glLineWidth(1.2f)
                 GLES30.glUniform4f(lineUCol, 0.40f, 0.50f, 0.65f, 0.45f * ambientDim)
                 GLES30.glDrawArrays(GLES30.GL_LINES, 0, 4)
@@ -1721,8 +1756,7 @@ class VisualizerRenderer(
                     }
                     overlayBuf.clear()
                     overlayBuf.put(overlayArr, 0, TL_LEN * 2)
-                    overlayBuf.position(0)
-                    GLES30.glVertexAttribPointer(lineAPos, 2, GLES30.GL_FLOAT, false, 0, overlayBuf)
+                    uploadOverlay(TL_LEN * 2)
                     GLES30.glLineWidth(2.4f)
                     GLES30.glUniform4f(lineUCol, r, g, b, 0.92f * ambientDim)
                     GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, TL_LEN)
@@ -1736,6 +1770,7 @@ class VisualizerRenderer(
         }
 
         GLES30.glDisableVertexAttribArray(lineAPos)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         GLES30.glDisable(GLES30.GL_BLEND)
     }
 
@@ -1849,7 +1884,7 @@ class VisualizerRenderer(
             try {
                 pend.parentFile?.mkdirs()
                 val w = BufferedWriter(FileWriter(pend, false))
-                w.write("wallMs,dtMs,preset,profile,src,demoPosSec,extPosSec,audioBufMs,rawRms,bass,mid,high,kick,snare,hat,beat,melPitch,melStr,melOnset,melPan,bpm,hype,visLuma,visPeak,visMotion,visFlash,visCx,visCy\n")
+                w.write("wallMs,dtMs,preset,profile,src,demoPosSec,extPosSec,audioBufMs,rawRms,bass,mid,high,kick,snare,hat,beat,melPitch,melStr,melOnset,melPan,bpm,hype,visLuma,visPeak,visMotion,visFlash,visCx,visCy,subBass,chordChange,sectionDrop,downbeat,electronicScore\n")
                 traceWriter = w
                 traceStartNs = frameNs
                 traceEndNs = frameNs + tracePendingSec * 1_000_000_000L
@@ -1879,14 +1914,16 @@ class VisualizerRenderer(
                 w.write(
                     String.format(
                         Locale.US,
-                        "%.2f,%.2f,%d,%s,%s,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+                        "%.2f,%.2f,%d,%s,%s,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
                         pendWallMs, pendDtMs, pendPreset, profClean, pendSrc,
                         pendDemoSec, pendExtSec, pendBufMs, pendRawRms,
                         pendMetrics.bass, pendMetrics.mid, pendMetrics.high,
                         pendMetrics.kick, pendMetrics.snare, pendMetrics.hihat, pendMetrics.beat,
                         pendMetrics.melodyPitch, pendMetrics.melodyStrength, pendMetrics.melodyOnset, pendMetrics.melodyPan,
                         pendMetrics.bpm, pendMetrics.hype,
-                        visLumaMean, visLumaPeak, visMotion, visFlash, visCentroidX, visCentroidY
+                        visLumaMean, visLumaPeak, visMotion, visFlash, visCentroidX, visCentroidY,
+                        pendMetrics.subBass, pendMetrics.chordChange, pendMetrics.sectionDrop,
+                        pendMetrics.downbeat, pendMetrics.electronicScore
                     )
                 )
                 traceFrames++
@@ -1899,7 +1936,7 @@ class VisualizerRenderer(
             pendExtSec = engine.externalPlayedSec
             pendBufMs = engine.audioBufferLatencyMs
             pendRawRms = engine.analyzer.rawRmsLevel
-            pendMetrics = metrics
+            pendMetrics.copyFrom(metrics)
             hasPendingTraceRow = true
         } catch (e: Exception) {
             Log.e("VinylVizTrace", "Write error: ${e.message}")
@@ -2338,7 +2375,8 @@ class VisualizerRenderer(
         lift: Float = 0f,
     ) {
         val needCompose = smoothMix > 0.001f || ambientDim < 0.998f ||
-            (timbreColorEnabled && !isBenchmarking) || zoom > 1.0005f || lift > 0.001f
+            abs(tintR - 1f) > 0.008f || abs(tintB - 1f) > 0.008f ||
+            zoom > 1.0005f || lift > 0.001f
         if (needCompose) {
             drawComposeBlitTex(srcTex, smoothMix, ambientDim, tintR, tintG, tintB, zoom, lift)
             return
@@ -2635,6 +2673,7 @@ uniform float uHigh;
 uniform float uBeat;
 uniform vec4 uOnsets;
 uniform vec4 uMelody;
+uniform vec4 uStruct;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -2647,12 +2686,12 @@ void main() {
     vec2 tang = vec2(-dir.y, dir.x);
 
     float spec = textureLod(uAudio, vec2(pt.meta.w, 0.16), 0.0).r;
-    float swirl = (0.35 + uBass * 0.95 + spec * 0.9 + uOnsets.y * 2.2) / (0.35 + r);
+    float swirl = (0.35 + uBass * 0.85 + uStruct.x * 0.45 + spec * 0.9 + uOnsets.y * 2.2 + uStruct.z * 1.8) / (0.35 + r);
     vec2 mTarget = vec2(uMelody.w * 0.72, mix(-0.62, 0.65, uMelody.x));
     vec2 toMel = mTarget - pos;
     float dMel = max(length(toMel), 0.04);
-    vec2 melPull = (toMel / dMel) * exp(-dMel * 2.5) * uMelody.y * 1.6;
-    vec2 acc = tang * swirl - pos * (0.32 - 0.65 * uOnsets.x) + dir * (spec * 0.35 + uOnsets.x * 1.45) + melPull;
+    vec2 melPull = (toMel / dMel) * exp(-dMel * 2.5) * uMelody.y * (1.6 + 0.8 * uStruct.w);
+    vec2 acc = tang * swirl - pos * (0.32 - 0.65 * uOnsets.x - 0.45 * uStruct.z) + dir * (spec * 0.35 + uOnsets.x * 1.45 + uStruct.z * 1.65) + melPull;
 
     vel = vel * 0.92 + acc * uDt;
     pos += vel * uDt;
@@ -2681,6 +2720,7 @@ uniform float uAspect;
 uniform float uBeat;
 uniform vec4 uOnsets;
 uniform vec4 uMelody;
+uniform vec4 uStruct;
 uniform vec3 uPalA;
 uniform vec3 uPalB;
 uniform vec3 uPalC;
@@ -2701,12 +2741,12 @@ void main() {
     gl_Position = vec4(screenPos, 0.0, 1.0);
     float speed = length(aPosVel.zw);
     vec2 mTarget = vec2(uMelody.w * 0.72, mix(-0.62, 0.65, uMelody.x));
-    float melNear = exp(-length(aPosVel.xy - mTarget) * 4.5) * (0.4 + 0.8 * uMelody.y + 0.6 * uMelody.z);
-    gl_PointSize = clamp(aMeta.y * (0.65 + speed * 0.6 + uOnsets.x * 0.95 + melNear * 0.75), 2.0, 14.0) * (uResY / 720.0);
-    vec3 nativeCol = hsv(fract(aMeta.x + length(aPosVel.xy) * 0.25 + uOnsets.y * 0.15), 0.88, 1.0);
+    float melNear = exp(-length(aPosVel.xy - mTarget) * 4.5) * (0.4 + 0.8 * uMelody.y + 0.6 * uMelody.z + 0.4 * uStruct.w);
+    gl_PointSize = clamp(aMeta.y * (0.65 + speed * 0.6 + uOnsets.x * 0.95 + uStruct.z * 0.85 + melNear * 0.75), 2.0, 14.0) * (uResY / 720.0);
+    vec3 nativeCol = hsv(fract(aMeta.x + length(aPosVel.xy) * 0.25 + uOnsets.y * 0.15 + uStruct.y * 0.22), 0.88, 1.0);
     vec3 finalCol = mix(nativeCol, pal(aMeta.w) * 1.15, uPalMix);
-    finalCol = mix(finalCol, vec3(0.85, 0.98, 1.0), clamp(uOnsets.y * 0.55 + melNear * 0.35, 0.0, 0.85));
-    float alpha = (0.22 + 0.38 * sin(aMeta.z * 3.14159)) * (0.45 + 0.95 * uOnsets.x + 0.55 * uOnsets.y + melNear * 0.65);
+    finalCol = mix(finalCol, vec3(0.85, 0.98, 1.0), clamp(uOnsets.y * 0.55 + uStruct.z * 0.50 + melNear * 0.35, 0.0, 0.85));
+    float alpha = (0.22 + 0.38 * sin(aMeta.z * 3.14159)) * (0.45 + 0.95 * uOnsets.x + 0.55 * uOnsets.y + uStruct.z * 0.70 + melNear * 0.65);
     vColor = vec4(finalCol, clamp(alpha, 0.08, 1.0));
 }
 """
@@ -2733,6 +2773,7 @@ uniform float uBass;
 uniform float uMid;
 uniform float uHigh;
 uniform float uBeat;
+uniform vec4 uStruct;
 uniform int uWarpMode;
 uniform float uWarpZoom;
 uniform float uWarpParam;
@@ -2746,13 +2787,13 @@ void main() {
     vFlow = vec2(0.0);
     highp vec2 p = uv - 0.5;
     if (uWarpMode == 0) {
-        float zoom = 0.994 - 0.012 * uBass - 0.044 * uBeat;
-        float rot = 0.008 * sin(uTime * 0.6) + 0.014 * (uHigh - uBass);
+        float zoom = 0.994 - 0.014 * uStruct.x - 0.044 * uBeat - 0.022 * uStruct.z;
+        float rot = 0.008 * sin(uTime * 0.6) + 0.014 * (uHigh - uBass) + 0.016 * uStruct.y;
         float c = cos(rot), s = sin(rot);
         vPrevUv = vec2(c * p.x - s * p.y, s * p.x + c * p.y) * zoom + 0.5
                 + vec2(sin(p.y * 8.0 + uTime) * 0.0012, cos(p.x * 8.0 - uTime) * 0.0012);
     } else if (uWarpMode == 1) {
-        vPrevUv = p * uWarpZoom + 0.5;
+        vPrevUv = p * (uWarpZoom - 0.012 * uStruct.z) + 0.5;
     } else if (uWarpMode == 2) {
         vPrevUv = vec2(uv.x, uv.y + uWarpZoom);
     } else if (uWarpMode == 3) {
@@ -2819,25 +2860,31 @@ uniform vec4 uMood;
 uniform vec4 uMelody;
 uniform float uMelodyOrb;
 uniform vec4 uRhythm;
+uniform vec4 uStruct;
 out vec4 fragColor;
 
 float fft(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.16)).r; }
 float waveL(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.50)).r - 0.5; }
 float waveR(float x) { return texture(uAudio, vec2(clamp(x, 0.0, 1.0), 0.83)).r - 0.5; }
 float vocalGlow() { return clamp(uRhythm.z * 0.95 + uRhythm.w * 0.65, 0.0, 1.5); }
-float downbeatFlash() { return uRhythm.y; }
+float downbeatFlash() { return clamp(uRhythm.y + uStruct.z * 0.85, 0.0, 1.5); }
+float subBass() { return uStruct.x; }
+float chordShift() { return uStruct.y; }
+float dropPulse() { return uStruct.z; }
+float melodyVel() { return uStruct.w; }
 vec3 palCol(float hNative, float tPal, float lum) {
-    float x = uPalMix > 0.5 ? clamp(tPal, 0.0, 1.0) : hNative;
-    return texture(uPalTex, vec2(x, 0.5)).rgb * lum;
+    float shift = uStruct.y * 0.14;
+    float x = uPalMix > 0.5 ? clamp(tPal + shift * 0.5, 0.0, 1.0) : (hNative + shift);
+    return texture(uPalTex, vec2(x, 0.5)).rgb * (lum * (1.0 + 0.28 * uStruct.z));
 }
 vec3 melodyOrb(vec2 p, vec3 tint) {
     if (uMelodyOrb < 0.5) return vec3(0.0);
     vec2 mPos = vec2(uMelody.w * 0.56, mix(-0.32, 0.34, uMelody.x));
     float md = length(p - mPos);
-    float core = exp(-md * 11.0) * (0.04 + 0.95 * uMelody.y + 0.70 * uMelody.z);
+    float core = exp(-md * 11.0) * (0.04 + 0.95 * uMelody.y + 0.70 * uMelody.z + 0.35 * uStruct.w);
     float hot = exp(-md * 28.0) * (0.08 + 1.25 * uMelody.y + 0.70 * uMelody.z);
     float ringR = 0.040 + 0.15 * (1.0 - uMelody.z);
-    float ring = smoothstep(0.015, 0.0, abs(md - ringR)) * uMelody.z * 1.35;
+    float ring = smoothstep(0.015, 0.0, abs(md - ringR)) * (uMelody.z + 0.45 * uStruct.w) * 1.35;
     return tint * (core + hot + ring);
 }
 """

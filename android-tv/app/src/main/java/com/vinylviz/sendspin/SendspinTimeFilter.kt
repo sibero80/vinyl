@@ -80,10 +80,11 @@ class SendspinTimeFilter {
 
             if (count == 1) {
                 val dt = (timeAddedUs - lastUpdateUs).toDouble().coerceAtLeast(1.0)
+                val prevP00 = p00
                 offset = measurementUs
                 p00 = variance
                 p01 = 0.0
-                p11 = ((p00 + variance) / (dt * dt)).coerceAtLeast(1e-8)
+                p11 = ((prevP00 + variance) / (dt * dt)).coerceAtLeast(1e-8)
                 lastUpdateUs = timeAddedUs
                 count = 2
                 publishLocked()

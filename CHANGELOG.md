@@ -2,6 +2,20 @@
 
 All notable changes to **VinylViz** are documented in this file.
 
+## [4.6.0] - 2026-12-21
+### Added & Fixed
+- **Scrollable TV Menus (`MainActivity.kt`):** Wrapped the **Settings Drawer** (18 rows), **Audio Reactivity & DSP** sub-menu (15 rows, live telemetry pinned at bottom), and **Bluetooth Setup Wizard** list inside D-pad-safe `MaxHeightScrollView` containers with automatic scroll-into-view and `[idx/total]` headers so options like `Auto-Cycle Presets` are always reachable on 720p/1080p screens.
+- **Native C++ DSP 2.0 Engine (`dsp_core.cpp`, `dsp_core.hpp`, `dsp_jni.cpp`, `AudioAnalyzer.kt`):**
+  - Migrated DSP analysis to a zero-alloc native C++ engine with single complex stereo FFT (`L + i·R`), complex coherence vocal mask, causal 15-frame median HPSS, lag-2 SuperFlux, Harte 6D HCDF (`chordChange`), Bar-1 downbeat lock, `sectionDrop`, `electronicScore`, and 5-band musical crossover.
+  - Eliminated JNI `GetPrimitiveArrayCritical` mutex blocking by copying PCM chunks via `GetShortArrayRegion` and splitting fine-grained `DspCore::inputMu_` from `computeMu`.
+  - Replaced scalar triple-buffer pinning with a ref-counted 4-slot `Snapshot` pool (`acquireSnapshot` / `releaseSnapshot(snap)`) and logged a clear error if `libvinylviz_dsp` fails to load.
+- **Rendering, Thread-Safety & Audio Pipeline Hardening (`VisualizerRenderer.kt`, `ProjectMBridge.kt`, `AvsBridge.kt`, `AudioEngine.kt`, `CubicStereoResampler.kt`, `SendspinSatellite.kt`, `SendspinTimeFilter.kt`):**
+  - Moved `projectM.onGlContextCreated` to the start of `onSurfaceCreated` so stale EGL handle destruction cannot delete freshly allocated GL resources.
+  - Switched `overlayVbo` to a 16 KB per-frame orphaned stream buffer with disjoint byte offsets to avoid Mali-G31 sync stalls.
+  - Fixed `CubicStereoResampler` chunk boundary limit (`inFrames - 2.0` + exact single allocation) and `AudioEngine` Catmull-Rom ring guard (`ringFill < 3` / `ringFill > 2`), joined worker threads before `analyzer.destroy()`, and forwarded `agcMult` to `libavs` (`avs_jni.cpp`).
+  - Added Sendspin `oldTr.destroy()` locking fix, Kalman `prevP00` fix, 32-bit `playbackHeadPosition` rollover unwrapping, zero-alloc LED/palette scratch buffers, lazy GLSL compilation, and portable OS/compiler detection for `buildHostDspLib`.
+- **Raspberry Pi Bridge (`pi-vinyl-bridge/vinyl_bridge.c`):** Added async radio worker thread, atomic config writes, `poll()`-based USB EP2 reads, async-signal-safe `on_sig()`, `atomic_int` busy flags, and synchronized `WIFI:ON`/`AUTO`/`OFF` status replies after `rfkill`.
+
 ## [4.5.0] - 2026-12-20
 ### Fixed & Improved
 - **Winamp AVS Native Memory Safety & 32-Bit ARM Stability (`scripts/build-libavs-android.sh`):**

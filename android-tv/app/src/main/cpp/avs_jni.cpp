@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -23,6 +24,8 @@ struct AvsHolder {
     std::mutex audioMu;
     std::vector<float> stagedLeft;
     std::vector<float> stagedRight;
+    std::vector<float> renderLeft;
+    std::vector<float> renderRight;
     std::vector<uint32_t> fb;
     int64_t sampleClock = 0;
 };
@@ -51,6 +54,8 @@ Java_com_vinylviz_AvsBridge_nativeCreate(JNIEnv* env, jobject /*thiz*/, jstring 
     holder->avs = avs;
     holder->stagedLeft.reserve(4096);
     holder->stagedRight.reserve(4096);
+    holder->renderLeft.reserve(4096);
+    holder->renderRight.reserve(4096);
     LOGI("libavs initialized");
     return reinterpret_cast<jlong>(holder);
 #else
@@ -86,7 +91,7 @@ Java_com_vinylviz_AvsBridge_nativeLoadPreset(JNIEnv* env, jobject /*thiz*/, jlon
 }
 
 JNIEXPORT void JNICALL
-Java_com_vinylviz_AvsBridge_nativeAddPcm16(JNIEnv* env, jobject /*thiz*/, jlong ptr, jshortArray pcm, jint frames) {
+Java_com_vinylviz_AvsBridge_nativeAddPcm16(JNIEnv* env, jobject /*thiz*/, jlong ptr, jshortArray pcm, jint frames, jfloat agcMult) {
 #if HAVE_LIBAVS
     if (!ptr || !pcm || frames <= 0) return;
     auto* holder = reinterpret_cast<AvsHolder*>(ptr);
@@ -100,15 +105,15 @@ Java_com_vinylviz_AvsBridge_nativeAddPcm16(JNIEnv* env, jobject /*thiz*/, jlong 
             holder->stagedLeft.clear();
             holder->stagedRight.clear();
         }
-        const float invScale = 1.0f / 32768.0f;
+        const float invScale = std::clamp(agcMult, 0.65f, 2.4f) / 32768.0f;
         for (jint i = 0; i < frames; ++i) {
-            holder->stagedLeft.push_back(static_cast<float>(data[i * 2]) * invScale);
-            holder->stagedRight.push_back(static_cast<float>(data[i * 2 + 1]) * invScale);
+            holder->stagedLeft.push_back(std::clamp(static_cast<float>(data[i * 2]) * invScale, -1.0f, 1.0f));
+            holder->stagedRight.push_back(std::clamp(static_cast<float>(data[i * 2 + 1]) * invScale, -1.0f, 1.0f));
         }
     }
     env->ReleaseShortArrayElements(pcm, data, JNI_ABORT);
 #else
-    (void)env; (void)ptr; (void)pcm; (void)frames;
+    (void)env; (void)ptr; (void)pcm; (void)frames; (void)agcMult;
 #endif
 }
 
@@ -129,16 +134,23 @@ Java_com_vinylviz_AvsBridge_nativeRenderRgba(
     std::lock_guard<std::mutex> lock(holder->renderMu);
     if (!holder->avs) return JNI_FALSE;
 
-    std::vector<float> left;
-    std::vector<float> right;
+    holder->renderLeft.clear();
+    holder->renderRight.clear();
     {
         std::lock_guard<std::mutex> aLock(holder->audioMu);
-        left.swap(holder->stagedLeft);
-        right.swap(holder->stagedRight);
+        holder->renderLeft.swap(holder->stagedLeft);
+        holder->renderRight.swap(holder->stagedRight);
     }
-    if (!left.empty()) {
-        holder->sampleClock += static_cast<int64_t>(left.size());
-        avs_audio_set(holder->avs, left.data(), right.data(), left.size(), 48000, holder->sampleClock);
+    if (!holder->renderLeft.empty()) {
+        holder->sampleClock += static_cast<int64_t>(holder->renderLeft.size());
+        avs_audio_set(
+            holder->avs,
+            holder->renderLeft.data(),
+            holder->renderRight.data(),
+            holder->renderLeft.size(),
+            48000,
+            holder->sampleClock
+        );
     }
 
     if (holder->fb.size() != aw * ah) {
